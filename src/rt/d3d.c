@@ -89,6 +89,7 @@ static u16 *snap;                     /* rt_w x rt_h */
 static int dirty3d;                   /* rt_tex has 3D the guest memory does not */
 static int active;                    /* the presenter shows rt_tex (d3d_frame_tex) */
 static int drew;                      /* something was drawn (not only cleared) since the last shown frame */
+static int d3d_frames;                 /* frames shown (SENT_TRIDUMP) */
 static u32 rs[256];                   /* DX3 render states */
 static u32 rs_default[256];
 
@@ -348,6 +349,7 @@ void d3d_show(u32 back, u32 prim)
     if (!drew) { rec_gfx("D3D frame: nothing drawn since the last one - not shown (the picture stays)"); return; }
     drew = 0;
     rec_gfx("D3D frame shown (device %d, %dx%d at %dx)", i, rt_w, rt_h, N);
+    d3d_frames++;
     resolve();
     u32 bm, pm; int bw, bh, bp, bb, pw, ph, pp, pb;
     /* the picture into the primary's top-left, where the game's own software
@@ -542,6 +544,20 @@ static void flush_tris(void)
         return;
     }
     rc_tris += nidx / 3;
+    {   /* test switch SENT_TRIDUMP=frame,x0,y0,x1,y1: every triangle of that frame touching the box (game pixels) */
+        static int on = -1, fr, bx0, by0, bx1, by1;
+        if (on < 0) on = getenv("SENT_TRIDUMP") && sscanf(getenv("SENT_TRIDUMP"), "%d,%d,%d,%d,%d", &fr, &bx0, &by0, &bx1, &by1) == 5;
+        if (on && d3d_frames == fr)
+            for (int k = 0; k + 2 < nidx; k += 3) {
+                TLV *a = &verts[idx[k]], *b = &verts[idx[k + 1]], *c = &verts[idx[k + 2]];
+                int in = 0;
+                TLV *t3[3] = { a, b, c };
+                for (int j = 0; j < 3; j++) if (t3[j]->x >= bx0 && t3[j]->x <= bx1 && t3[j]->y >= by0 && t3[j]->y <= by1) in = 1;
+                if (!in) continue;
+                rec_gfx("TRI tex %u mb %u | %.1f,%.1f uv %.4f,%.4f c %08x s %x | %.1f,%.1f uv %.4f,%.4f c %08x | %.1f,%.1f uv %.4f,%.4f c %08x | z %.4f",
+                        rs[1], rs[21], a->x, a->y, a->u, a->v, a->c, a->s, b->x, b->y, b->u, b->v, b->c, c->x, c->y, c->u, c->v, c->c, a->z);
+            }
+    }
     rc_persp |= rs[4] ? 2 : 1;
     if (rs[28]) rc_fog = 1;
     if (rs[29]) rc_spec = 1;

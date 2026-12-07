@@ -294,4 +294,50 @@ void N_scene_tlv(void)
     u32 n = RD32(RD32(RD32(th - 0x70) + 0x18) - 0x68 + th);
     if (n > 8) n = 8;
     for (u32 k = 0; k < n; k++) WR32(dest + k * 32 + 20, 1);
+
+    /* Game bug: the screen-edge clipper 4b8c40 (a polygon that pokes out of
+       the view) adds the view's corner as a new vertex when a polygon leaves
+       through two edges, but gives it the texture position of its neighbour on
+       the edge - the floor under the crate at the start folded and streaked in
+       the bottom-right corner.  Vertices on the edges themselves are right.  A
+       vertex exactly on a corner of the clip rectangle gets its texture
+       position again from the game's own unclipped polygon (the same
+       triangles (0 1 2) (0 2 3), the same affine mapping). */
+    {
+        u32 R = RD32(RD32(th - 0x70) + 0x18) + th;
+        int x0 = (s16)RD16(R - 0x50), y0 = (s16)RD16(R - 0x4e);
+        int x1 = x0 + (s16)RD16(R - 0x54) - 1, y1 = y0 + (s16)RD16(R - 0x52) - 1;
+        u32 P = RD32(RD32(RD32(th - 0x70) + 8) - 0x24 + th);
+        int n0 = P ? (s16)RD16(P + 0x40) : 0;
+        u32 cb = RD32(0x52cad8), co = cb ? RD32(RD32(cb + 100) + 4) : 0;
+        int ox = cb ? (s16)RD16(co + 0x98 + cb) : 0, oy = cb ? (s16)RD16(co + 0x9a + cb) : 0;
+        float tw = (float)(s16)RD16(0x57f030) - 1.f, thh = (float)(s16)RD16(0x57f032) - 1.f;
+        if ((n0 == 3 || n0 == 4) && tw > 0 && thh > 0)
+            for (u32 k = 0; k < n; k++) {
+                float *v = (float *)(MEM + dest + k * 32);
+                int x = (int)v[0], y = (int)v[1];
+                if (!((x == x0 || x == x1) && (y == y0 || y == y1)) || v[0] != (float)x || v[1] != (float)y) continue;
+                float px[4], py[4], pu[4], pv[4];
+                for (int i = 0; i < n0; i++) {
+                    px[i] = (float)((s16)RD16(P + i * 12) + ox); py[i] = (float)((s16)RD16(P + i * 12 + 2) + oy);
+                    pu[i] = (float)(s16)RD16(P + i * 12 + 8); pv[i] = (float)(s16)RD16(P + i * 12 + 10);
+                }
+                int tri[2][3] = { { 0, 1, 2 }, { 0, 2, 3 } }, done = 0;
+                for (int t = 0; t < (n0 == 4 ? 2 : 1) && !done; t++) {
+                    int a = tri[t][0], b = tri[t][1], c = tri[t][2];
+                    float d = (py[b] - py[c]) * (px[a] - px[c]) + (px[c] - px[b]) * (py[a] - py[c]);
+                    if (d > -1e-6f && d < 1e-6f) continue;
+                    float la = ((py[b] - py[c]) * (x - px[c]) + (px[c] - px[b]) * (y - py[c])) / d;
+                    float lb = ((py[c] - py[a]) * (x - px[c]) + (px[a] - px[c]) * (y - py[c])) / d;
+                    float lc = 1.f - la - lb;
+                    if (n0 == 4 && t == 0 && (la < -0.001f || lb < -0.001f || lc < -0.001f)) continue;   /* in the other half */
+                    float u = la * pu[a] + lb * pu[b] + lc * pu[c], w = la * pv[a] + lb * pv[b] + lc * pv[c];
+                    static int said;
+                    if (said++ < 10)
+                        rec_gfx("GAME clip corner %d,%d texture %.3f,%.3f -> %.3f,%.3f (game's clipper gave the neighbour's)", x, y, v[6], v[7], u / tw, w / thh);
+                    v[6] = u / tw; v[7] = w / thh;
+                    done = 1;
+                }
+            }
+    }
 }
