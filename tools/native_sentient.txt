@@ -20,3 +20,6 @@
 473470 N_ptr_in_view wrap
 463638 N_xform wrap
 4636f5 N_xform2 wrap
+461670 N_outcode wrap
+4614f0 N_draw_room wrap
+462e10 N_poly_clip wrap

@@ -448,30 +448,44 @@ void wide_changed(void)
    0, 0x10 right of 320, 2 / 1 beyond the guard band (256 more); a polygon
    with every vertex off one side is dropped.  Widescreen: the side bits are
    worked out again for -E .. 320 + E, so the sides get their polygons. */
-static void wide_xform_bits(u32 dst, u32 segs)
+/* one segment (count << 16 | first) of transformed vertices: side bits for -E .. 320 + E */
+static void wide_seg_bits(u32 dst, u32 u)
 {
     int E = (wide_w - 320) / 2;
-    u32 n = RD32(segs);
-    if (n > 256) return;
-    static int said;
-    for (u32 i = 0; i < n; i++) {
-        u32 u = RD32(segs + 4 + 4 * i);
-        if (!u) continue;
-        u32 start = u & 0xffff, cnt = u >> 16;
-        if (cnt > 8192) continue;
-        if (said < 3) { said++; rec_gfx("GAME transform: %u segment(s), first %u vertices from %u (widescreen side bits)", n, cnt, start); }
-        for (u32 v = start; v < start + cnt; v++) {
-            u32 a = dst + v * 32;
-            if ((s32)RD32(a + 8) < 1) continue;   /* behind the eye: as the game said */
-            int x = (s16)RD16(a + 0xc);
-            u32 f = RD32(a + 0x10) & ~0x33u;
-            if (x < -E - 0xff) f |= 2;
-            if (x < -E) f |= 0x20;
-            if (x >= 320 + E) f |= 0x10;
-            if (x >= 320 + E + 0x100) f |= 1;
+    u32 start = u & 0xffff, cnt = u >> 16;
+    if (!cnt || cnt > 8192) return;
+    for (u32 v = start; v < start + cnt; v++) {
+        u32 a = dst + v * 32;
+        int x = (s16)RD16(a + 0xc);
+        u32 f = RD32(a + 0x10) & ~0x33u;
+        if ((s32)RD32(a + 8) < 1) {   /* behind the eye: the game's mirrored bits, wider */
+            if (x > -E - 0x101) f |= 2;
+            if (x >= -E) f |= 0x20;
+            if (x <= 320 + E) f |= 0x10;
+            if (x <= 320 + E + 0x100) f |= 1;
             WR32(a + 0x10, f);
+            continue;
         }
+        if (x < -E - 0xff) f |= 2;
+        if (x < -E) f |= 0x20;
+        if (x >= 320 + E) f |= 0x10;
+        if (x >= 320 + E + 0x100) f |= 1;
+        WR32(a + 0x10, f);
     }
+}
+/* the segment list: n, n segments (one per part); m, m pairs (segment, the
+   two parts sharing it); a last segment (count 0 = none) */
+static void wide_xform_bits(u32 dst, u32 segs)
+{
+    u32 p = segs, n = RD32(p);
+    if (n > 256) return;
+    p += 4;
+    for (u32 i = 0; i < n; i++, p += 4) wide_seg_bits(dst, RD32(p));
+    u32 m = RD32(p);
+    p += 4;
+    if (m > 256) return;
+    for (u32 i = 0; i < m; i++, p += 8) wide_seg_bits(dst, RD32(p));
+    wide_seg_bits(dst, RD32(p));
 }
 void N_xform(void)
 {
@@ -484,4 +498,82 @@ void N_xform2(void)
     u32 dst = RD32(cpu.r[R_ESP] + 8), segs = RD32(cpu.r[R_ESP] + 12);
     rt_wrap_orig("N_xform2", NULL)();
     if (wide_w && dst && segs) wide_xform_bits(dst, segs);
+}
+
+/* 461670 (cdecl: a view-space point x y z): its outcode.  The camera scales x
+   so that the 4:3 picture's edge is |x| = z: 0x10 right of it, 0x20 left,
+   1 / 2 beyond the guard band z + 512z/320; objects and polygons wholly out
+   one side are skipped.  Widescreen: the edge is |x| = z * wide_w / 320 -
+   the side bits are worked out again for it (points in front of the eye). */
+void N_outcode(void)
+{
+    u32 p = RD32(cpu.r[R_ESP] + 4);
+    s32 x = (s32)RD32(p), z = (s32)RD32(p + 8);
+    rt_wrap_orig("N_outcode", NULL)();
+    if (!wide_w) return;
+    u32 f = cpu.r[R_EAX] & ~0x33u;
+    if (z < 1) {   /* behind the eye: the game's own mirrored test (x >= z means right), wider */
+        if (z == 0) z = -1;
+        long long edge = (long long)z * wide_w / 320, guard = ((long long)z + ((long long)z << 9) / 320) * wide_w / 320;
+        if (x >= edge) f |= 0x10;
+        if (x >= guard) f |= 1;
+        if (-(long long)x >= edge) f |= 0x20;
+        if (-(long long)x >= guard) f |= 2;
+        cpu.r[R_EAX] = f;
+        return;
+    }
+    long long ax = x < 0 ? -(long long)x : x;
+    long long edge = (long long)z * wide_w / 320, guard = ((long long)z + ((long long)z << 9) / 320) * wide_w / 320;
+    if (x < 0) { if (ax >= edge) f |= 0x20; if (ax >= guard) f |= 2; }
+    else { if (ax >= edge) f |= 0x10; if (ax >= guard) f |= 1; }
+    cpu.r[R_EAX] = f;
+}
+
+/* TEST (SENT_ROOMLOG=1): 4614f0 (cdecl short room): which rooms are drawn, each frame's set when it changes */
+void N_draw_room(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("SENT_ROOMLOG") != NULL;
+    if (on) {
+        static u32 frame_mark, set[8], last[8];
+        u32 f = rec_frame;
+        if (f != frame_mark) {
+            if (memcmp(set, last, sizeof set)) {
+                memcpy(last, set, sizeof set);
+                char b[300]; int k = 0;
+                for (int i = 0; i < 256; i++) if (set[i >> 5] >> (i & 31) & 1) k += snprintf(b + k, sizeof b - k, " %d", i);
+                rec_gfx("GAME rooms drawn:%s", b);
+            }
+            memset(set, 0, sizeof set);
+            frame_mark = f;
+        }
+        int r = (s16)RD32(cpu.r[R_ESP] + 4);
+        if (r >= 0 && r < 256) set[r >> 5] |= 1u << (r & 31);
+    }
+    rt_wrap_orig("N_draw_room", NULL)();
+}
+
+/* TEST (SENT_POLYLOG=1): 462e10 (cdecl: polygon): log polygons whose vertices
+   all share a bit (the game drops those) - screen x, y and bits */
+void N_poly_clip(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("SENT_POLYLOG") != NULL;
+    if (on && wide_w) {
+        u32 p = RD32(cpu.r[R_ESP] + 4), vb = RD32(0x55896c);
+        int n = (s16)RD16(p + 0x40);
+        if (n >= 3 && n <= 8 && vb) {
+            u32 andf = 0xffffffffu, orf = 0;
+            char b[400]; int k = 0;
+            for (int i = 0; i < n; i++) {
+                int vi = (s16)RD16(p + 0x44 + 2 * i);
+                u32 a = vb + vi * 32, f = RD32(a + 0x10);
+                andf &= f; orf |= f;
+                k += snprintf(b + k, sizeof b - k, " (%d,%d z%d f%x)", (s16)RD16(a + 0xc), (s16)RD16(a + 0xe), (s32)RD32(a + 8), f);
+            }
+            static int cnt;
+            if (andf && cnt++ < 400) rec_gfx("POLY dropped: and %x or %x:%s", andf, orf, b);
+        }
+    }
+    rt_wrap_orig("N_poly_clip", NULL)();
 }
