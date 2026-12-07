@@ -1,0 +1,905 @@
+/* Direct3D (DirectX 3, immediate mode with execute buffers) replacement on
+ * Direct3D 9, drawn at N times the game's resolution.
+ *
+ * Sentient's D3D driver (its "Direct 3D (Full Screen 640*480)" mode) does
+ * all transforming and lighting itself: every execute buffer holds
+ * pre-transformed D3DTLVERTEX vertices (copied with PROCESSVERTICES COPY),
+ * render states and triangle lists.  Here those become D3D9 draws of the
+ * same 32-byte vertices with x,y scaled by N into a render-target texture
+ * (rt_tex) of N x the back buffer's size - real higher internal resolution.
+ *
+ * The back buffer stays a plain 16-bit DirectDraw surface in guest memory
+ * that the game also draws 2D into (text, icons) with Lock / Blt.  The two
+ * are kept together:
+ *   - snap = the picture we believe the guest memory holds; pixels where the
+ *     memory differs from it were drawn in 2D since: before each 3D draw and
+ *     before presenting, those are drawn over rt_tex (sync_2d);
+ *   - before the game reads the surface (Lock, GetDC, Blt from it) after 3D
+ *     was drawn, rt_tex is scaled down into the memory (resolve), so its own
+ *     effects and the front buffer see the real picture.
+ * Flip presents rt_tex through the presenter's filter chain (present.c).
+ *
+ * COM objects are guest memory [vtable][index] like ddraw.c's. */
+#define WIN32_LEAN_AND_MEAN
+#define COBJMACROS
+#include <windows.h>
+#include <d3d9.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include "rt.h"
+
+#define D3D_OK 0
+#define DDERR_GENERIC 0x80004005u
+#define DDERR_INVALIDPARAMS 0x80070057u
+#define DDERR_UNSUPPORTED 0x80004001u
+#define D3DERR_EXECUTE_LOCKED 0x887602c4u
+
+/* ddraw.c */
+int dd_surf_info(u32 obj, u32 *mem, int *w, int *h, int *pitch, int *bpp);
+int dd_surf_index(u32 obj);
+int dd_surf_colorkey(u32 obj, u32 *lo, u32 *hi);
+/* present.c */
+IDirect3DDevice9 *present_device(void);
+extern int opt_render;
+
+static int dbg = -1;
+#define DBG(...) do { if (dbg) rt_log(__VA_ARGS__); } while (0)
+
+/* ---------------- objects ---------------- */
+static u32 vt_d3d, vt_dev, vt_vp, vt_mat, vt_tex, vt_eb, vt_light;
+static u32 obj_d3d;
+
+typedef struct { u32 obj; float col[4]; u32 tex; } Mat;          /* background material */
+typedef struct { u32 obj; int x, y, w, h; u32 bg; } Vp;           /* viewport */
+typedef struct { u32 obj; u32 mem, size, data_set; u32 ed[12]; int locked; } EB;   /* execute buffer, ed = D3DEXECUTEDATA */
+typedef struct {
+    u32 obj, surf;              /* COM object, its DirectDraw surface */
+    IDirect3DTexture9 *t;
+    int w, h, dirty, has_ck;
+} Tex;
+
+#define NMAT 64
+#define NVP 16
+#define NEB 64
+#define NTEX 4096
+static Mat mats[NMAT];
+static Vp vps[NVP];
+static EB ebs[NEB];
+static Tex texs[NTEX];
+static int nmat = 1, nvp = 1, neb = 1, ntex = 1;     /* index 0 unused (handle 0 = none) */
+static u16 surf_tex[8192];                          /* DirectDraw surface index -> texture index */
+
+static int idx_of(u32 obj) { return obj ? (int)RD32(obj + 4) : 0; }
+static u32 new_obj(u32 vt, int idx) { u32 o = gmalloc(8); WR32(o, vt); WR32(o + 4, (u32)idx); return o; }
+
+/* ---------------- device state ---------------- */
+static u32 dev_obj, rt_surf;          /* the device and its render target (the back buffer) */
+static int rt_w, rt_h, N = 1;
+static IDirect3DDevice9 *dev;
+static IDirect3DTexture9 *rt_tex, *small_tex, *ov_tex;
+static IDirect3DSurface9 *rt_s, *zb_s, *small_s, *sys_s;
+static u16 *snap;                     /* rt_w x rt_h */
+static int dirty3d;                   /* rt_tex has 3D the guest memory does not */
+static int active;                    /* the presenter shows rt_tex (d3d_frame_tex) */
+static u32 rs[256];                   /* DX3 render states */
+static u32 rs_default[256];
+
+/* Every device (one per render-target surface: the back buffer, and
+   textures the game renders into) keeps the state above; select_dev swaps
+   it in. */
+typedef struct {
+    u32 obj, surf;
+    int w, h, N;
+    IDirect3DTexture9 *rt_tex, *small_tex, *ov_tex;
+    IDirect3DSurface9 *rt_s, *zb_s, *small_s, *sys_s;
+    u16 *snap;
+    int dirty3d, active;
+    u32 rs[256];
+} DevS;
+#define NDEV 16
+static DevS devs[NDEV];
+static int ndev = 1, curdev = 0;
+static u32 vp_dev[16];                /* viewport index -> device index (AddViewport) */
+static void select_dev(int i)
+{
+    if (i == curdev || i <= 0 || i >= ndev) return;
+    DevS *o = &devs[curdev];
+    if (curdev > 0) {
+        o->surf = rt_surf; o->w = rt_w; o->h = rt_h; o->N = N;
+        o->rt_tex = rt_tex; o->small_tex = small_tex; o->ov_tex = ov_tex;
+        o->rt_s = rt_s; o->zb_s = zb_s; o->small_s = small_s; o->sys_s = sys_s;
+        o->snap = snap; o->dirty3d = dirty3d; o->active = active;
+        memcpy(o->rs, rs, sizeof rs);
+    }
+    DevS *d = &devs[i];
+    dev_obj = d->obj; rt_surf = d->surf; rt_w = d->w; rt_h = d->h; N = d->N ? d->N : 1;
+    rt_tex = d->rt_tex; small_tex = d->small_tex; ov_tex = d->ov_tex;
+    rt_s = d->rt_s; zb_s = d->zb_s; small_s = d->small_s; sys_s = d->sys_s;
+    snap = d->snap; dirty3d = d->dirty3d; active = d->active;
+    memcpy(rs, d->rs, sizeof rs);
+    curdev = i;
+}
+static int dev_of_surf(u32 surf)
+{
+    if (curdev > 0 && rt_surf == surf) return curdev;
+    for (int i = 1; i < ndev; i++) if (i != curdev && devs[i].surf == surf) return i;
+    return 0;
+}
+/* a texture that is also a render target: its N x picture */
+static IDirect3DTexture9 *rt_tex_of_surf(u32 surf)
+{
+    int i = dev_of_surf(surf);
+    if (!i) return NULL;
+    return i == curdev ? rt_tex : devs[i].rt_tex;
+}
+
+/* 32-byte D3DTLVERTEX */
+typedef struct { float x, y, z, rhw; u32 c, s; float u, v; } TLV;
+#define MAXV 65536
+static TLV verts[MAXV];               /* the device's vertex array (PROCESSVERTICES dest) */
+static TLV dv[MAXV];                  /* scaled copies for drawing */
+static u16 idx[3 * 65536];
+static int nidx;
+
+static void rt_release(void)
+{
+    if (rt_s) { IDirect3DSurface9_Release(rt_s); rt_s = NULL; }
+    if (rt_tex) { IDirect3DTexture9_Release(rt_tex); rt_tex = NULL; }
+    if (zb_s) { IDirect3DSurface9_Release(zb_s); zb_s = NULL; }
+    if (small_s) { IDirect3DSurface9_Release(small_s); small_s = NULL; }
+    if (small_tex) { IDirect3DTexture9_Release(small_tex); small_tex = NULL; }
+    if (sys_s) { IDirect3DSurface9_Release(sys_s); sys_s = NULL; }
+    if (ov_tex) { IDirect3DTexture9_Release(ov_tex); ov_tex = NULL; }
+}
+
+static int rt_create(void)
+{
+    u32 mem; int pitch, bpp;
+    if (!dd_surf_info(rt_surf, &mem, &rt_w, &rt_h, &pitch, &bpp)) return 0;
+    dev = present_device();
+    if (!dev) { rt_log("d3d: no Direct3D 9 device\n"); return 0; }
+    N = opt_render < 1 ? 1 : opt_render > 8 ? 8 : opt_render;
+    const char *e = getenv(ENV("RENDER"));
+    if (e && atoi(e) >= 1 && atoi(e) <= 8) N = atoi(e);
+    /* Sentient's whole picture is 320x240 (its DirectDraw mode doubles every
+       pixel, its D3D driver draws into the top-left 320x240 of the 640x480
+       back buffer): that part is the render target, at 2N x - "4x" of the
+       640x480 screen = 8x of the game's own resolution */
+    if (rt_w == 640 && rt_h == 480) { rt_w = 320; rt_h = 240; N *= 2; }
+    rt_release();
+    if (FAILED(IDirect3DDevice9_CreateTexture(dev, rt_w * N, rt_h * N, 1, D3DUSAGE_RENDERTARGET, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, &rt_tex, NULL))) {
+        rt_log("d3d: render target %dx%d failed\n", rt_w * N, rt_h * N);
+        return 0;
+    }
+    IDirect3DTexture9_GetSurfaceLevel(rt_tex, 0, &rt_s);
+    IDirect3DDevice9_CreateDepthStencilSurface(dev, rt_w * N, rt_h * N, D3DFMT_D24X8, D3DMULTISAMPLE_NONE, 0, FALSE, &zb_s, NULL);
+    IDirect3DDevice9_CreateTexture(dev, rt_w, rt_h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, &small_tex, NULL);
+    if (small_tex) IDirect3DTexture9_GetSurfaceLevel(small_tex, 0, &small_s);
+    IDirect3DDevice9_CreateOffscreenPlainSurface(dev, rt_w, rt_h, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &sys_s, NULL);
+    IDirect3DDevice9_CreateTexture(dev, rt_w, rt_h, 1, D3DUSAGE_DYNAMIC, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &ov_tex, NULL);
+    free(snap);
+    snap = calloc((size_t)rt_w * rt_h, 2);
+    memcpy(snap, MEM + mem, 0);   /* filled below */
+    for (int y = 0; y < rt_h; y++) memcpy(snap + y * rt_w, MEM + mem + y * pitch, rt_w * 2);
+    /* start from the surface's current picture */
+    IDirect3DDevice9_ColorFill(dev, rt_s, NULL, 0);
+    dirty3d = 0;
+    rt_log("d3d: render target %dx%d at %dx (%dx%d)\n", rt_w, rt_h, N, rt_w * N, rt_h * N);
+    return 1;
+}
+
+/* ---------------- 2D <-> 3D ---------------- */
+static inline u32 c565(u16 c)
+{
+    u32 r = (c >> 11) & 31, g = (c >> 5) & 63, b = c & 31;
+    return 0xff000000u | ((r << 3 | r >> 2) << 16) | ((g << 2 | g >> 4) << 8) | (b << 3 | b >> 2);
+}
+
+static void set_target(void)
+{
+    IDirect3DDevice9_SetRenderTarget(dev, 0, rt_s);
+    IDirect3DDevice9_SetDepthStencilSurface(dev, zb_s);
+    D3DVIEWPORT9 v = { 0, 0, (DWORD)(rt_w * N), (DWORD)(rt_h * N), 0, 1 };
+    IDirect3DDevice9_SetViewport(dev, &v);
+}
+
+/* the pixels the game drew into the surface itself since snap was taken go over rt_tex */
+static void sync_2d(void)
+{
+    if (!rt_s || !ov_tex) return;
+    u32 mem; int w, h, pitch, bpp;
+    if (!dd_surf_info(rt_surf, &mem, &w, &h, &pitch, &bpp) || w < rt_w || h < rt_h) return;
+    int x0 = rt_w, y0 = rt_h, x1 = -1, y1 = -1;
+    for (int y = 0; y < rt_h; y++) {
+        const u16 *m = (const u16 *)(MEM + mem + y * pitch), *s = snap + y * rt_w;
+        if (!memcmp(m, s, rt_w * 2)) continue;
+        for (int x = 0; x < rt_w; x++) if (m[x] != s[x]) { if (x < x0) x0 = x; if (x > x1) x1 = x; }
+        if (y < y0) y0 = y;
+        y1 = y;
+    }
+    if (x1 < 0) return;
+    D3DLOCKED_RECT lr;
+    RECT r = { x0, y0, x1 + 1, y1 + 1 };
+    if (FAILED(IDirect3DTexture9_LockRect(ov_tex, 0, &lr, &r, 0))) return;
+    for (int y = y0; y <= y1; y++) {
+        u16 *m = (u16 *)(MEM + mem + y * pitch), *s = snap + y * rt_w;
+        u32 *d = (u32 *)((u8 *)lr.pBits + (y - y0) * lr.Pitch);
+        for (int x = x0; x <= x1; x++) {
+            d[x - x0] = m[x] != s[x] ? c565(m[x]) : 0;
+            s[x] = m[x];
+        }
+    }
+    IDirect3DTexture9_UnlockRect(ov_tex, 0);
+    /* draw the changed rectangle, transparent where nothing changed */
+    IDirect3DDevice9_BeginScene(dev);
+    set_target();
+    IDirect3DDevice9_SetVertexShader(dev, NULL);
+    IDirect3DDevice9_SetPixelShader(dev, NULL);
+    IDirect3DDevice9_SetFVF(dev, D3DFVF_XYZRHW | D3DFVF_TEX1);
+    IDirect3DDevice9_SetRenderState(dev, D3DRS_ZENABLE, FALSE);
+    IDirect3DDevice9_SetRenderState(dev, D3DRS_ZWRITEENABLE, FALSE);
+    IDirect3DDevice9_SetRenderState(dev, D3DRS_CULLMODE, D3DCULL_NONE);
+    IDirect3DDevice9_SetRenderState(dev, D3DRS_ALPHABLENDENABLE, FALSE);
+    IDirect3DDevice9_SetRenderState(dev, D3DRS_ALPHATESTENABLE, TRUE);
+    IDirect3DDevice9_SetRenderState(dev, D3DRS_ALPHAREF, 0x80);
+    IDirect3DDevice9_SetRenderState(dev, D3DRS_ALPHAFUNC, D3DCMP_GREATEREQUAL);
+    IDirect3DDevice9_SetRenderState(dev, D3DRS_FOGENABLE, FALSE);
+    IDirect3DDevice9_SetRenderState(dev, D3DRS_SPECULARENABLE, FALSE);
+    IDirect3DDevice9_SetTexture(dev, 0, (IDirect3DBaseTexture9 *)ov_tex);
+    IDirect3DDevice9_SetTextureStageState(dev, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    IDirect3DDevice9_SetTextureStageState(dev, 0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    IDirect3DDevice9_SetTextureStageState(dev, 0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    IDirect3DDevice9_SetTextureStageState(dev, 0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+    IDirect3DDevice9_SetTextureStageState(dev, 1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+    IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+    IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+    IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+    float u0 = 0, v0 = 0, u1 = (float)(x1 + 1 - x0) / rt_w, v1 = (float)(y1 + 1 - y0) / rt_h;
+    float X0 = x0 * N - 0.5f, Y0 = y0 * N - 0.5f, X1 = (x1 + 1) * N - 0.5f, Y1 = (y1 + 1) * N - 0.5f;
+    struct { float x, y, z, w, u, v; } q[4] = {
+        { X0, Y0, 0, 1, u0, v0 }, { X1, Y0, 0, 1, u1, v0 }, { X0, Y1, 0, 1, u0, v1 }, { X1, Y1, 0, 1, u1, v1 } };
+    IDirect3DDevice9_DrawPrimitiveUP(dev, D3DPT_TRIANGLESTRIP, 2, q, sizeof q[0]);
+    IDirect3DDevice9_SetRenderState(dev, D3DRS_ALPHATESTENABLE, FALSE);
+    IDirect3DDevice9_EndScene(dev);
+}
+
+/* rt_tex scaled down into the guest surface (the game reads what it drew) */
+static void resolve(void)
+{
+    if (!dirty3d || !rt_s || !small_s || !sys_s) return;
+    dirty3d = 0;
+    u32 mem; int w, h, pitch, bpp;
+    if (!dd_surf_info(rt_surf, &mem, &w, &h, &pitch, &bpp) || w < rt_w || h < rt_h) return;
+    if (FAILED(IDirect3DDevice9_StretchRect(dev, rt_s, NULL, small_s, NULL, D3DTEXF_LINEAR))) return;
+    if (FAILED(IDirect3DDevice9_GetRenderTargetData(dev, small_s, sys_s))) return;
+    D3DLOCKED_RECT lr;
+    if (FAILED(IDirect3DSurface9_LockRect(sys_s, &lr, NULL, D3DLOCK_READONLY))) return;
+    for (int y = 0; y < rt_h; y++) {
+        const u32 *s = (const u32 *)((const u8 *)lr.pBits + y * lr.Pitch);
+        u16 *m = (u16 *)(MEM + mem + y * pitch);
+        for (int x = 0; x < rt_w; x++) {
+            u32 c = s[x];
+            m[x] = (u16)(((c >> 8) & 0xf800) | ((c >> 5) & 0x07e0) | ((c >> 3) & 0x001f));
+        }
+        memcpy(snap + y * rt_w, m, rt_w * 2);
+    }
+    IDirect3DSurface9_UnlockRect(sys_s);
+}
+
+/* ddraw.c: the game is about to read the surface */
+void d3d_surface_read(u32 obj)
+{
+    int i = dev_of_surf(obj);
+    if (!i) return;
+    select_dev(i);
+    if (rt_s) { sync_2d(); resolve(); }
+}
+/* ddraw.c: the game wrote a surface (texture contents changed) */
+void d3d_surface_written(u32 obj)
+{
+    int i = dd_surf_index(obj);
+    if (i > 0 && i < 8192 && surf_tex[i]) texs[surf_tex[i]].dirty = 1;
+}
+/* ddraw.c: a flip of the chain whose back buffer is ours: present rt_tex */
+static int main_dev;                   /* the device whose picture is shown */
+int d3d_flip(u32 back_obj)
+{
+    int i = dev_of_surf(back_obj);
+    if (!i) return 0;
+    select_dev(i);
+    main_dev = i;
+    if (!rt_s) return 0;
+    sync_2d();
+    resolve();          /* the front buffer (and later reads) get the full picture */
+    active = 1;
+    return 1;
+}
+/* ddraw.c: after the flip swapped the memory: the new back buffer's picture */
+void d3d_after_flip(void)
+{
+    u32 mem; int w, h, pitch, bpp;
+    if (!rt_s || !dd_surf_info(rt_surf, &mem, &w, &h, &pitch, &bpp) || w < rt_w || h < rt_h) return;
+    for (int y = 0; y < rt_h; y++) memcpy(snap + y * rt_w, MEM + mem + y * pitch, rt_w * 2);
+}
+/* sentient_game.c (the game's "show the frame", 47b0a0): the back buffer's
+   picture goes to the primary (1x, for anything that reads it) and its
+   N x picture to the screen */
+void dd_present_d3d(void);
+void d3d_show(u32 back, u32 prim)
+{
+    int i = dev_of_surf(back);
+    if (!i) return;
+    select_dev(i);
+    main_dev = i;
+    if (!rt_s) return;
+    sync_2d();
+    resolve();
+    u32 bm, pm; int bw, bh, bp, bb, pw, ph, pp, pb;
+    /* like the original: the picture into the middle of the primary */
+    if (dd_surf_info(back, &bm, &bw, &bh, &bp, &bb) && dd_surf_info(prim, &pm, &pw, &ph, &pp, &pb) && bb == pb && pw >= rt_w && ph >= rt_h) {
+        int ox = (pw - rt_w) / 2, oy = (ph - rt_h) / 2;
+        for (int y = 0; y < rt_h; y++) memcpy(MEM + pm + (oy + y) * pp + ox * pb / 8, MEM + bm + y * bp, rt_w * bb / 8);
+    }
+    active = 1;
+    dd_present_d3d();
+}
+
+/* present.c: the picture to show instead of the 1x frame (NULL = none) */
+IDirect3DTexture9 *d3d_frame_tex(int *w, int *h)
+{
+    if (main_dev <= 0) return NULL;
+    select_dev(main_dev);
+    if (!active || !rt_tex) return NULL;
+    *w = rt_w * N; *h = rt_h * N;
+    return rt_tex;
+}
+/* ddraw.c: a surface went away - the render target with it */
+void d3d_surface_released(u32 obj)
+{
+    int i = obj ? dev_of_surf(obj) : 0;
+    if (!i) return;
+    select_dev(i);
+    rt_release(); rt_surf = 0; active = 0;
+    devs[i].surf = 0;
+    if (main_dev == i) main_dev = 0;
+}
+
+/* ---------------- textures ---------------- */
+static IDirect3DTexture9 *tex_get(int h)
+{
+    if (h <= 0 || h >= ntex || !texs[h].obj) return NULL;
+    Tex *t = &texs[h];
+    IDirect3DTexture9 *rtt = rt_tex_of_surf(t->surf);   /* rendered by Direct3D: the N x picture */
+    if (rtt && rtt != rt_tex) { t->has_ck = 0; return rtt; }
+    u32 mem; int w, hh, pitch, bpp;
+    if (!dd_surf_info(t->surf, &mem, &w, &hh, &pitch, &bpp)) return NULL;
+    if (t->t && (t->w != w || t->h != hh)) { IDirect3DTexture9_Release(t->t); t->t = NULL; }
+    if (!t->t) {
+        if (FAILED(IDirect3DDevice9_CreateTexture(dev, w, hh, 1, D3DUSAGE_DYNAMIC, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &t->t, NULL))) return NULL;
+        t->w = w; t->h = hh; t->dirty = 1;
+    }
+    if (t->dirty) {
+        u32 lo = 0, hi = 0;
+        t->has_ck = dd_surf_colorkey(t->surf, &lo, &hi);
+        D3DLOCKED_RECT lr;
+        if (SUCCEEDED(IDirect3DTexture9_LockRect(t->t, 0, &lr, NULL, D3DLOCK_DISCARD))) {
+            for (int y = 0; y < hh; y++) {
+                u32 *d = (u32 *)((u8 *)lr.pBits + y * lr.Pitch);
+                if (bpp == 16) {
+                    const u16 *s = (const u16 *)(MEM + mem + y * pitch);
+                    for (int x = 0; x < w; x++) d[x] = (t->has_ck && s[x] >= lo && s[x] <= hi) ? 0 : c565(s[x]);
+                } else {
+                    const u8 *s = MEM + mem + y * pitch;
+                    for (int x = 0; x < w; x++) d[x] = 0xff000000u | (s[x] * 0x010101u);
+                }
+            }
+            IDirect3DTexture9_UnlockRect(t->t, 0);
+        }
+        t->dirty = 0;
+    }
+    return t->t;
+}
+
+/* ---------------- drawing ---------------- */
+static void apply_states(void)
+{
+    IDirect3DDevice9_SetVertexShader(dev, NULL);
+    IDirect3DDevice9_SetPixelShader(dev, NULL);
+    IDirect3DDevice9_SetFVF(dev, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | D3DFVF_TEX1);
+    IDirect3DDevice9_SetRenderState(dev, D3DRS_LIGHTING, FALSE);
+    IDirect3DDevice9_SetRenderState(dev, D3DRS_ZENABLE, rs[7] ? D3DZB_TRUE : D3DZB_FALSE);
+    IDirect3DDevice9_SetRenderState(dev, D3DRS_ZWRITEENABLE, rs[14] ? TRUE : FALSE);
+    IDirect3DDevice9_SetRenderState(dev, D3DRS_ZFUNC, rs[23] >= 1 && rs[23] <= 8 ? rs[23] : D3DCMP_LESSEQUAL);
+    IDirect3DDevice9_SetRenderState(dev, D3DRS_SHADEMODE, rs[9] == 1 ? D3DSHADE_FLAT : D3DSHADE_GOURAUD);
+    IDirect3DDevice9_SetRenderState(dev, D3DRS_CULLMODE, rs[22] >= 1 && rs[22] <= 3 ? rs[22] : D3DCULL_NONE);
+    IDirect3DDevice9_SetRenderState(dev, D3DRS_FILLMODE, rs[8] >= 1 && rs[8] <= 3 ? rs[8] : D3DFILL_SOLID);
+    IDirect3DDevice9_SetRenderState(dev, D3DRS_ALPHABLENDENABLE, rs[27] ? TRUE : FALSE);
+    IDirect3DDevice9_SetRenderState(dev, D3DRS_SRCBLEND, rs[19] ? rs[19] : D3DBLEND_SRCALPHA);
+    IDirect3DDevice9_SetRenderState(dev, D3DRS_DESTBLEND, rs[20] ? rs[20] : D3DBLEND_INVSRCALPHA);
+    int tex_h = (int)rs[1];
+    IDirect3DTexture9 *t = tex_get(tex_h);
+    int ck = t && texs[tex_h].has_ck;
+    IDirect3DDevice9_SetRenderState(dev, D3DRS_ALPHATESTENABLE, (rs[15] || ck) ? TRUE : FALSE);
+    IDirect3DDevice9_SetRenderState(dev, D3DRS_ALPHAREF, ck && !rs[15] ? 0x80 : (rs[24] & 0xff));
+    IDirect3DDevice9_SetRenderState(dev, D3DRS_ALPHAFUNC, ck && !rs[15] ? D3DCMP_GREATEREQUAL : (rs[25] >= 1 && rs[25] <= 8 ? rs[25] : D3DCMP_ALWAYS));
+    IDirect3DDevice9_SetRenderState(dev, D3DRS_SPECULARENABLE, rs[29] ? TRUE : FALSE);
+    IDirect3DDevice9_SetRenderState(dev, D3DRS_FOGENABLE, rs[28] ? TRUE : FALSE);
+    IDirect3DDevice9_SetRenderState(dev, D3DRS_FOGCOLOR, rs[34]);
+    IDirect3DDevice9_SetRenderState(dev, D3DRS_FOGTABLEMODE, D3DFOG_NONE);
+    IDirect3DDevice9_SetRenderState(dev, D3DRS_FOGVERTEXMODE, D3DFOG_NONE);
+    IDirect3DDevice9_SetRenderState(dev, D3DRS_DITHERENABLE, FALSE);
+    IDirect3DDevice9_SetTexture(dev, 0, (IDirect3DBaseTexture9 *)t);
+    int lin = rs[17] >= 2 || rs[18] >= 2;
+    IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_MAGFILTER, lin ? D3DTEXF_LINEAR : D3DTEXF_POINT);
+    IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_MINFILTER, lin ? D3DTEXF_LINEAR : D3DTEXF_POINT);
+    u32 ad = rs[3] == 3 ? D3DTADDRESS_CLAMP : rs[3] == 2 ? D3DTADDRESS_MIRROR : D3DTADDRESS_WRAP;
+    IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_ADDRESSU, ad);
+    IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_ADDRESSV, ad);
+    /* TEXTUREMAPBLEND */
+    u32 mb = rs[21] ? rs[21] : 2;
+    if (!t) {
+        IDirect3DDevice9_SetTextureStageState(dev, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);
+        IDirect3DDevice9_SetTextureStageState(dev, 0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG2);
+    } else switch (mb) {
+    case 1: case 5: case 7:   /* DECAL, DECALMASK, COPY */
+        IDirect3DDevice9_SetTextureStageState(dev, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+        IDirect3DDevice9_SetTextureStageState(dev, 0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+        break;
+    case 3:                    /* DECALALPHA */
+        IDirect3DDevice9_SetTextureStageState(dev, 0, D3DTSS_COLOROP, D3DTOP_BLENDTEXTUREALPHA);
+        IDirect3DDevice9_SetTextureStageState(dev, 0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG2);
+        break;
+    case 4:                    /* MODULATEALPHA */
+        IDirect3DDevice9_SetTextureStageState(dev, 0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+        IDirect3DDevice9_SetTextureStageState(dev, 0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
+        break;
+    case 8:                    /* ADD */
+        IDirect3DDevice9_SetTextureStageState(dev, 0, D3DTSS_COLOROP, D3DTOP_ADD);
+        IDirect3DDevice9_SetTextureStageState(dev, 0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG2);
+        break;
+    default:                   /* MODULATE, MODULATEMASK: colour key -> texture alpha, else vertex alpha */
+        IDirect3DDevice9_SetTextureStageState(dev, 0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+        IDirect3DDevice9_SetTextureStageState(dev, 0, D3DTSS_ALPHAOP, ck ? D3DTOP_MODULATE : D3DTOP_SELECTARG2);
+        break;
+    }
+    IDirect3DDevice9_SetTextureStageState(dev, 0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    IDirect3DDevice9_SetTextureStageState(dev, 0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+    IDirect3DDevice9_SetTextureStageState(dev, 0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+    IDirect3DDevice9_SetTextureStageState(dev, 0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
+    IDirect3DDevice9_SetTextureStageState(dev, 1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    IDirect3DDevice9_SetTextureStageState(dev, 1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+}
+
+static int states_dirty = 1;
+static void flush_tris(void)
+{
+    if (!nidx) return;
+    if (states_dirty) { apply_states(); states_dirty = 0; }
+    int minv = 65535, maxv = 0;
+    for (int i = 0; i < nidx; i++) { if (idx[i] < minv) minv = idx[i]; if (idx[i] > maxv) maxv = idx[i]; }
+    for (int i = minv; i <= maxv; i++) {
+        dv[i] = verts[i];
+        dv[i].x = (verts[i].x + 0.5f) * N - 0.5f;
+        dv[i].y = (verts[i].y + 0.5f) * N - 0.5f;
+    }
+    IDirect3DDevice9_DrawIndexedPrimitiveUP(dev, D3DPT_TRIANGLELIST, minv, maxv - minv + 1, nidx / 3, idx, D3DFMT_INDEX16, dv, sizeof(TLV));
+    dirty3d = 1;
+    nidx = 0;
+}
+
+static void set_rs(u32 type, u32 val)
+{
+    if (type >= 256) return;
+    if (rs[type] == val) return;
+    flush_tris();
+    rs[type] = val;
+    states_dirty = 1;
+}
+
+static int unknown_op_logged[16];
+static void execute(EB *e)
+{
+    u32 base = e->mem;
+    u32 voff = e->ed[1], vcnt = e->ed[2], ioff = e->ed[3], ilen = e->ed[4];
+    if (!rt_s && !rt_create()) return;
+    sync_2d();
+    IDirect3DDevice9_BeginScene(dev);
+    set_target();
+    states_dirty = 1;
+    nidx = 0;
+    u32 p = base + ioff, end = base + ioff + ilen;
+    while (p < end) {
+        u32 op = RD8(p), sz = RD8(p + 1), cnt = RD16(p + 2);
+        u32 d = p + 4;
+        p = d + sz * cnt;
+        switch (op) {
+        case 3:   /* TRIANGLE: v1 v2 v3 flags (words) */
+            for (u32 i = 0; i < cnt; i++, d += sz) {
+                if (nidx + 3 > (int)(sizeof idx / sizeof idx[0])) flush_tris();
+                idx[nidx++] = RD16(d); idx[nidx++] = RD16(d + 2); idx[nidx++] = RD16(d + 4);
+            }
+            break;
+        case 8:   /* STATERENDER: type value */
+            for (u32 i = 0; i < cnt; i++, d += sz) set_rs(RD32(d), RD32(d + 4));
+            break;
+        case 9:   /* PROCESSVERTICES: flags, start, dest, count */
+            for (u32 i = 0; i < cnt; i++, d += sz) {
+                u32 fl = RD32(d), st = RD16(d + 4), de = RD16(d + 6), n = RD32(d + 8);
+                if ((fl & 7) != 2) { static int l; if (l++ < 5) rt_log("d3d: PROCESSVERTICES op %u (only COPY done)\n", fl & 7); }
+                flush_tris();
+                for (u32 k = 0; k < n && de + k < MAXV && st + k < vcnt; k++)
+                    memcpy(&verts[de + k], MEM + base + voff + (st + k) * 32, 32);
+            }
+            break;
+        case 1:   /* POINT: count, first */
+        case 2:   /* LINE */
+        case 13:  /* SPAN */
+            if (!unknown_op_logged[op]++) rt_log("d3d: execute op %u not drawn\n", op);
+            break;
+        case 4: case 5: case 6: case 7: case 14:   /* matrices, transform/light state, status: nothing for TL vertices */
+            break;
+        case 10:  /* TEXTURELOAD dest src */
+            for (u32 i = 0; i < cnt; i++, d += sz) {
+                u32 dh = RD32(d), sh = RD32(d + 4);
+                if (dh > 0 && dh < (u32)ntex && sh > 0 && sh < (u32)ntex) {
+                    u32 dm, sm; int dw, dhh, dp, db, sw, shh, sp, sb;
+                    if (dd_surf_info(texs[dh].surf, &dm, &dw, &dhh, &dp, &db) && dd_surf_info(texs[sh].surf, &sm, &sw, &shh, &sp, &sb) && dw == sw && dhh == shh && db == sb) {
+                        for (int y = 0; y < dhh; y++) memcpy(MEM + dm + y * dp, MEM + sm + y * sp, dw * db / 8);
+                        texs[dh].dirty = 1;
+                        if ((int)rs[1] == (int)dh) states_dirty = 1;
+                    }
+                }
+            }
+            break;
+        case 11:  /* EXIT */
+            p = end;
+            break;
+        case 12:  /* BRANCHFORWARD: not used by Sentient */
+            if (!unknown_op_logged[op]++) rt_log("d3d: execute op BRANCHFORWARD ignored\n");
+            break;
+        default:
+            if (op < 16 && !unknown_op_logged[op]++) rt_log("d3d: unknown execute op %u\n", op);
+            if (op >= 16) { static int l; if (l++ < 5) rt_log("d3d: bad execute op %u at +%x\n", op, d - 4 - base); p = end; }
+            break;
+        }
+    }
+    flush_tris();
+    IDirect3DDevice9_EndScene(dev);
+}
+
+/* ---------------- IDirect3D ---------------- */
+static void x_AddRef(void) { RET(2, 1); }
+static void x_Release(void) { RET(1, 1); }
+static void x_ok1(void) { RET(D3D_OK, 1); }
+static void x_ok2(void) { RET(D3D_OK, 2); }
+static void x_ok3(void) { RET(D3D_OK, 3); }
+static void x_ok4(void) { RET(D3D_OK, 4); }
+static void x_unsup2(void) { RET(DDERR_UNSUPPORTED, 2); }
+static void x_unsup3(void) { RET(DDERR_UNSUPPORTED, 3); }
+static void x_unsup4(void) { RET(DDERR_UNSUPPORTED, 4); }
+static void x_unsup5(void) { RET(DDERR_UNSUPPORTED, 5); }
+static void x_QI(void) { WR32(ARG(2), ARG(0)); RET(D3D_OK, 3); }
+
+/* the D3DDEVICEDESC (DirectX 3, 0xac bytes) of a hardware RGB device */
+static void dev_desc(u32 d, int hw)
+{
+    memset(MEM + d, 0, 0xac);
+    WR32(d, 0xac);
+    if (!hw) return;                      /* software description: empty */
+    WR32(d + 4, 0x7ff);                   /* every D3DDD_ field valid */
+    WR32(d + 8, 2);                       /* D3DCOLOR_RGB */
+    WR32(d + 0xc, 0x1 | 0x10 | 0x40 | 0x200 | 0x400 | 0x800);   /* FLOATTLVERTEX, EXECUTESYSTEMMEMORY, TLVERTEXSYSTEMMEMORY, TEXTUREVIDEOMEMORY, DRAWPRIMTLVERTEX, CANRENDERAFTERFLIP */
+    WR32(d + 0x10, 8); WR32(d + 0x14, 1);                          /* transform caps: CLIP */
+    WR32(d + 0x18, 1);                                             /* bClipping */
+    WR32(d + 0x1c, 16); WR32(d + 0x20, 7); WR32(d + 0x24, 2); WR32(d + 0x28, 8);   /* lighting caps */
+    for (int k = 0; k < 2; k++) {        /* line caps (0x2c), triangle caps (0x64) */
+        u32 c = d + (k ? 0x64 : 0x2c);
+        WR32(c + 0x00, 0x38);
+        WR32(c + 0x04, 0x7f);            /* misc: masks, culling */
+        WR32(c + 0x08, 0x1 | 0x10 | 0x20 | 0x80);   /* raster: DITHER ZTEST SUBPIXEL FOGVERTEX */
+        WR32(c + 0x0c, 0xff);            /* z compare: all */
+        WR32(c + 0x10, 0x1fff);          /* src blend: all */
+        WR32(c + 0x14, 0x1fff);          /* dest blend: all */
+        WR32(c + 0x18, 0xff);            /* alpha compare: all */
+        WR32(c + 0x1c, 0xfffff);         /* shade: colour/specular/alpha/fog gouraud+flat */
+        WR32(c + 0x20, 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20);   /* texture: PERSPECTIVE POW2 ALPHA TRANSPARENCY BORDER SQUAREONLY */
+        WR32(c + 0x24, 0x3f);            /* filter: nearest, linear, mip* */
+        WR32(c + 0x28, 0xff);            /* texture blend: all */
+        WR32(c + 0x2c, 0x7);             /* address: wrap, mirror, clamp */
+    }
+    WR32(d + 0x9c, 0x400 | 0x100);       /* render bit depth: DDBD_16, DDBD_32 */
+    WR32(d + 0xa0, 0x400);               /* z-buffer: DDBD_16 */
+    WR32(d + 0xa4, 0);                   /* no buffer size limit */
+    WR32(d + 0xa8, 65535);               /* vertices */
+}
+
+static const u8 GUID_HAL[16] = { 0xe0, 0x3d, 0xe6, 0x84, 0xaa, 0x46, 0xcf, 0x11, 0x81, 0x6f, 0x00, 0x00, 0xc0, 0x20, 0x15, 0x6e };
+
+/* EnumDevices(this, cb, ctx): one hardware RGB device */
+static void d3d_EnumDevices(void)
+{
+    u32 g = gmalloc(16), hw = gmalloc(0xac), sw = gmalloc(0xac);
+    memcpy(MEM + g, GUID_HAL, 16);
+    dev_desc(hw, 1);
+    dev_desc(sw, 0);
+    u32 desc = gstrdup("PC Native Direct3D"), name = gstrdup("Direct3D HAL");
+    guest_call(ARG(1), 6, g, desc, name, hw, sw, ARG(2));
+    RET(D3D_OK, 3);
+}
+static void d3d_CreateMaterial(void)
+{
+    if (nmat >= NMAT) RET(DDERR_GENERIC, 3);
+    Mat *m = &mats[nmat];
+    memset(m, 0, sizeof *m);
+    m->obj = new_obj(vt_mat, nmat);
+    nmat++;
+    WR32(ARG(1), m->obj);
+    RET(D3D_OK, 3);
+}
+static void d3d_CreateViewport(void)
+{
+    if (nvp >= NVP) RET(DDERR_GENERIC, 3);
+    Vp *v = &vps[nvp];
+    memset(v, 0, sizeof *v);
+    v->obj = new_obj(vt_vp, nvp);
+    v->w = 640; v->h = 480;
+    nvp++;
+    WR32(ARG(1), v->obj);
+    RET(D3D_OK, 3);
+}
+static void d3d_CreateLight(void) { WR32(ARG(1), new_obj(vt_light, 0)); RET(D3D_OK, 3); }
+
+/* ---------------- IDirect3DMaterial ---------------- */
+/* SetMaterial(this, D3DMATERIAL*): diffuse colour at +4 (r,g,b,a floats) */
+static void m_SetMaterial(void)
+{
+    int i = idx_of(ARG(0));
+    if (i > 0 && i < NMAT) for (int k = 0; k < 4; k++) { u32 b = RD32(ARG(1) + 4 + 4 * k); memcpy(&mats[i].col[k], &b, 4); }
+    RET(D3D_OK, 2);
+}
+static void m_GetMaterial(void) { RET(D3D_OK, 2); }
+static void m_GetHandle(void) { WR32(ARG(2), (u32)idx_of(ARG(0))); RET(D3D_OK, 3); }
+
+/* ---------------- IDirect3DViewport ---------------- */
+static void v_SetViewport(void)
+{
+    int i = idx_of(ARG(0));
+    u32 d = ARG(1);
+    if (i > 0 && i < NVP) { vps[i].x = RD32(d + 4); vps[i].y = RD32(d + 8); vps[i].w = RD32(d + 12); vps[i].h = RD32(d + 16); }
+    RET(D3D_OK, 2);
+}
+static void v_GetViewport(void)
+{
+    int i = idx_of(ARG(0));
+    u32 d = ARG(1);
+    if (i > 0 && i < NVP) { WR32(d + 4, vps[i].x); WR32(d + 8, vps[i].y); WR32(d + 12, vps[i].w); WR32(d + 16, vps[i].h); }
+    RET(D3D_OK, 2);
+}
+static void v_SetBackground(void) { int i = idx_of(ARG(0)); if (i > 0 && i < NVP) vps[i].bg = ARG(1); RET(D3D_OK, 2); }
+static void v_GetBackground(void) { int i = idx_of(ARG(0)); WR32(ARG(1), i > 0 && i < NVP ? vps[i].bg : 0); WR32(ARG(2), 1); RET(D3D_OK, 3); }
+/* Clear(this, count, rects, flags): 1 = target (background material), 2 = z-buffer */
+static void v_Clear(void)
+{
+    int i = idx_of(ARG(0));
+    u32 n = ARG(1), r = ARG(2), fl = ARG(3);
+    if (i > 0 && i < 16 && vp_dev[i]) select_dev((int)vp_dev[i]);
+    if (!rt_s && rt_surf) rt_create();
+    if (!rt_s) RET(D3D_OK, 4);
+    sync_2d();
+    u32 col = 0;
+    if (i > 0 && i < NVP && vps[i].bg > 0 && vps[i].bg < (u32)NMAT) {
+        Mat *m = &mats[vps[i].bg];
+        int cr = (int)(m->col[0] * 255 + 0.5f), cg = (int)(m->col[1] * 255 + 0.5f), cb = (int)(m->col[2] * 255 + 0.5f);
+        col = ((u32)(cr < 0 ? 0 : cr > 255 ? 255 : cr) << 16) | ((u32)(cg < 0 ? 0 : cg > 255 ? 255 : cg) << 8) | (u32)(cb < 0 ? 0 : cb > 255 ? 255 : cb);
+    }
+    D3DRECT rr[16];
+    if (n > 16) n = 16;
+    for (u32 k = 0; k < n; k++) {
+        rr[k].x1 = (s32)RD32(r + 16 * k) * N; rr[k].y1 = (s32)RD32(r + 16 * k + 4) * N;
+        rr[k].x2 = (s32)RD32(r + 16 * k + 8) * N; rr[k].y2 = (s32)RD32(r + 16 * k + 12) * N;
+    }
+    IDirect3DDevice9_BeginScene(dev);
+    set_target();
+    DWORD f = ((fl & 1) ? D3DCLEAR_TARGET : 0) | ((fl & 2) && zb_s ? D3DCLEAR_ZBUFFER : 0);
+    if (f) IDirect3DDevice9_Clear(dev, n, n ? rr : NULL, f, col, 1.0f, 0);
+    IDirect3DDevice9_EndScene(dev);
+    if (fl & 1) dirty3d = 1;
+    RET(D3D_OK, 4);
+}
+
+/* ---------------- IDirect3DTexture ---------------- */
+/* GetHandle(this, device, &handle) */
+static void t_GetHandle(void) { WR32(ARG(2), (u32)idx_of(ARG(0))); RET(D3D_OK, 3); }
+/* Load(this, src texture): copy the source surface's pixels into ours */
+static void t_Load(void)
+{
+    int di = idx_of(ARG(0)), si = idx_of(ARG(1));
+    if (di <= 0 || di >= ntex || si <= 0 || si >= ntex) RET(DDERR_INVALIDPARAMS, 2);
+    u32 dm, sm; int dw, dh, dp, db, sw, sh, sp, sb;
+    if (!dd_surf_info(texs[di].surf, &dm, &dw, &dh, &dp, &db) || !dd_surf_info(texs[si].surf, &sm, &sw, &sh, &sp, &sb)) RET(DDERR_INVALIDPARAMS, 2);
+    if (dw != sw || dh != sh || db != sb) { rt_log("d3d: Load %dx%d/%d -> %dx%d/%d\n", sw, sh, sb, dw, dh, db); RET(DDERR_INVALIDPARAMS, 2); }
+    for (int y = 0; y < dh; y++) memcpy(MEM + dm + y * dp, MEM + sm + y * sp, dw * db / 8);
+    texs[di].dirty = 1;
+    RET(D3D_OK, 2);
+}
+static void t_PaletteChanged(void) { int i = idx_of(ARG(0)); if (i > 0 && i < ntex) texs[i].dirty = 1; RET(D3D_OK, 3); }
+
+/* ---------------- IDirect3DExecuteBuffer ---------------- */
+/* Lock(this, D3DEXECUTEBUFFERDESC*): size, flags, caps, buffer size, lpData */
+static void e_Lock(void)
+{
+    int i = idx_of(ARG(0));
+    if (i <= 0 || i >= NEB) RET(DDERR_INVALIDPARAMS, 2);
+    WR32(ARG(1) + 4, 1 | 4);
+    WR32(ARG(1) + 12, ebs[i].size);
+    WR32(ARG(1) + 16, ebs[i].mem);
+    ebs[i].locked = 1;
+    RET(D3D_OK, 2);
+}
+static void e_Unlock(void) { int i = idx_of(ARG(0)); if (i > 0 && i < NEB) ebs[i].locked = 0; RET(D3D_OK, 1); }
+static void e_SetExecuteData(void)
+{
+    int i = idx_of(ARG(0));
+    if (i > 0 && i < NEB) for (int k = 0; k < 12; k++) ebs[i].ed[k] = RD32(ARG(1) + 4 * k);
+    RET(D3D_OK, 2);
+}
+static void e_GetExecuteData(void)
+{
+    int i = idx_of(ARG(0));
+    if (i > 0 && i < NEB) for (int k = 0; k < 12; k++) WR32(ARG(1) + 4 * k, ebs[i].ed[k]);
+    RET(D3D_OK, 2);
+}
+
+/* ---------------- IDirect3DDevice ---------------- */
+static void dv_GetCaps(void) { dev_desc(ARG(1), 1); dev_desc(ARG(2), 0); RET(D3D_OK, 3); }
+/* CreateExecuteBuffer(this, desc, &eb, outer) */
+static void dv_CreateExecuteBuffer(void)
+{
+    if (neb >= NEB) RET(DDERR_GENERIC, 4);
+    u32 d = ARG(1), fl = RD32(d + 4);
+    EB *e = &ebs[neb];
+    memset(e, 0, sizeof *e);
+    e->size = RD32(d + 12);
+    e->mem = (fl & 4) && RD32(d + 16) ? RD32(d + 16) : gcalloc(e->size ? e->size : 4);
+    e->obj = new_obj(vt_eb, neb);
+    neb++;
+    DBG("d3d: execute buffer %u bytes\n", e->size);
+    WR32(ARG(2), e->obj);
+    RET(D3D_OK, 4);
+}
+/* Execute(this, eb, viewport, flags) */
+static void dv_Execute(void)
+{
+    int i = idx_of(ARG(1));
+    select_dev(idx_of(ARG(0)));
+    static int n;
+    if (dbg && n++ < 20) rt_log("d3d: Execute device %d eb %d (%u vertices, %u instruction bytes)\n", curdev, i, i > 0 && i < NEB ? ebs[i].ed[2] : 0, i > 0 && i < NEB ? ebs[i].ed[4] : 0);
+    if (i > 0 && i < NEB) execute(&ebs[i]);
+    RET(D3D_OK, 4);
+}
+/* EnumTextureFormats(this, cb, ctx): 16-bit RGB 565 (the display's format) */
+static void dv_EnumTextureFormats(void)
+{
+    u32 d = gcalloc(0x6c);
+    WR32(d, 0x6c);
+    WR32(d + 4, 0x1000);
+    WR32(d + 0x48, 32); WR32(d + 0x48 + 4, 0x40); WR32(d + 0x48 + 12, 16);
+    WR32(d + 0x48 + 16, 0xf800); WR32(d + 0x48 + 20, 0x07e0); WR32(d + 0x48 + 24, 0x001f);
+    guest_call(ARG(1), 2, d, ARG(2));
+    RET(D3D_OK, 3);
+}
+static void dv_GetStats(void) { RET(D3D_OK, 2); }
+/* AddViewport(this, viewport): which device a viewport's Clear draws on */
+static void dv_AddViewport(void) { int v = idx_of(ARG(1)); if (v > 0 && v < 16) vp_dev[v] = (u32)idx_of(ARG(0)); RET(D3D_OK, 2); }
+static void dv_GetDirect3D(void) { WR32(ARG(1), obj_d3d); RET(D3D_OK, 2); }
+
+/* ---------------- creation (ddraw.c) ---------------- */
+static u32 make_vt(const NativeFn *fns, const char *pfx, int n)
+{
+    u32 vt = gmalloc(4 * n);
+    for (int i = 0; i < n; i++) {
+        char *nm = malloc(48);
+        snprintf(nm, 48, "%s#%d", pfx, i);
+        WR32(vt + 4 * i, thunk_new(fns[i], nm));
+    }
+    return vt;
+}
+
+static void init_vtables(void)
+{
+    if (vt_d3d) return;
+    dbg = getenv(ENV("D3DDEBUG")) != NULL;
+    static const NativeFn d3[] = { x_QI, x_AddRef, x_Release, x_ok2, d3d_EnumDevices, d3d_CreateLight, d3d_CreateMaterial,
+                                   d3d_CreateViewport, x_unsup3 };
+    vt_d3d = make_vt(d3, "IDirect3D", 9);
+    static const NativeFn dv[] = { x_QI, x_AddRef, x_Release, x_ok4, dv_GetCaps, x_ok3, dv_CreateExecuteBuffer, dv_GetStats,
+                                   dv_Execute, dv_AddViewport, x_ok2, x_unsup4, x_unsup5, x_unsup3, dv_EnumTextureFormats, x_unsup2,
+                                   x_ok3, x_ok3, x_ok2, x_ok1, x_ok1, dv_GetDirect3D };
+    vt_dev = make_vt(dv, "IDirect3DDevice", 22);
+    static const NativeFn vp[] = { x_QI, x_AddRef, x_Release, x_ok2, v_GetViewport, v_SetViewport, x_unsup5, x_unsup5,
+                                   v_SetBackground, v_GetBackground, x_ok2, x_unsup3, v_Clear, x_ok2, x_ok2, x_unsup4 };
+    vt_vp = make_vt(vp, "IDirect3DViewport", 16);
+    static const NativeFn mt[] = { x_QI, x_AddRef, x_Release, x_ok2, m_SetMaterial, m_GetMaterial, m_GetHandle, x_ok1, x_ok1 };
+    vt_mat = make_vt(mt, "IDirect3DMaterial", 9);
+    static const NativeFn tx[] = { x_QI, x_AddRef, x_Release, x_ok3, t_GetHandle, t_PaletteChanged, t_Load, x_ok1 };
+    vt_tex = make_vt(tx, "IDirect3DTexture", 8);
+    static const NativeFn eb[] = { x_QI, x_AddRef, x_Release, x_ok3, e_Lock, e_Unlock, e_SetExecuteData, e_GetExecuteData, x_ok4, x_ok2 };
+    vt_eb = make_vt(eb, "IDirect3DExecuteBuffer", 10);
+    static const NativeFn lt[] = { x_QI, x_AddRef, x_Release, x_ok2, x_ok2, x_ok2 };
+    vt_light = make_vt(lt, "IDirect3DLight", 6);
+    u32 *r = rs_default;
+    r[7] = 1; r[14] = 1; r[23] = 4; r[9] = 2; r[22] = 1; r[21] = 2; r[19] = 5; r[20] = 6; r[8] = 3; r[3] = 1;
+}
+
+/* DirectDraw::QueryInterface(IID_IDirect3D) */
+u32 d3d_object(void)
+{
+    init_vtables();
+    if (!obj_d3d) obj_d3d = new_obj(vt_d3d, 0);
+    return obj_d3d;
+}
+
+/* Surface::QueryInterface: a device (render target = this surface) or a
+   texture interface for it; 0 = not ours */
+u32 d3d_surface_qi(u32 surf, u32 iid)
+{
+    static const u8 IID_TEX[16] = { 0xe0, 0xd9, 0xdc, 0x2c, 0xa0, 0x25, 0xcf, 0x11, 0xa3, 0x1a, 0x00, 0xaa, 0x00, 0xb9, 0x33, 0x56 };
+    init_vtables();
+    if (!memcmp(MEM + iid, GUID_HAL, 16)) {
+        int i = dev_of_surf(surf);
+        if (!i) {
+            if (ndev >= NDEV) return 0;
+            i = ndev++;
+            memset(&devs[i], 0, sizeof devs[i]);
+            devs[i].obj = new_obj(vt_dev, i);
+            devs[i].surf = surf;
+            memcpy(devs[i].rs, rs_default, sizeof rs_default);
+            select_dev(i);
+            rt_create();
+        }
+        rt_log("d3d: device %d on surface %08x\n", i, surf);
+        return devs[i].obj;
+    }
+    if (!memcmp(MEM + iid, IID_TEX, 16)) {
+        int si = dd_surf_index(surf);
+        if (si > 0 && si < 8192 && surf_tex[si] && texs[surf_tex[si]].surf == surf) return texs[surf_tex[si]].obj;
+        if (ntex >= NTEX) { rt_log("d3d: out of textures\n"); return 0; }
+        Tex *t = &texs[ntex];
+        memset(t, 0, sizeof *t);
+        t->obj = new_obj(vt_tex, ntex);
+        t->surf = surf;
+        t->dirty = 1;
+        if (si > 0 && si < 8192) surf_tex[si] = (u16)ntex;
+        ntex++;
+        return t->obj;
+    }
+    return 0;
+}
+
+/* test switch SENT_HISHOT: the N x picture as a BMP */
+void d3d_shot(const char *path)
+{
+    if (main_dev > 0) select_dev(main_dev);
+    if (!rt_s || !dev) return;
+    IDirect3DSurface9 *sys = NULL;
+    if (FAILED(IDirect3DDevice9_CreateOffscreenPlainSurface(dev, rt_w * N, rt_h * N, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &sys, NULL))) return;
+    if (SUCCEEDED(IDirect3DDevice9_GetRenderTargetData(dev, rt_s, sys))) {
+        D3DLOCKED_RECT lr;
+        if (SUCCEEDED(IDirect3DSurface9_LockRect(sys, &lr, NULL, D3DLOCK_READONLY))) {
+            FILE *f = fopen(path, "wb");
+            int w = rt_w * N, h = rt_h * N;
+            if (f) {
+                BITMAPFILEHEADER fh = { 0x4d42, (DWORD)(sizeof fh + 40 + w * h * 4), 0, 0, sizeof fh + 40 };
+                BITMAPINFOHEADER ih = { 40, w, -h, 1, 32, 0, (DWORD)(w * h * 4), 0, 0, 0, 0 };
+                fwrite(&fh, sizeof fh, 1, f);
+                fwrite(&ih, 40, 1, f);
+                for (int y = 0; y < h; y++) fwrite((u8 *)lr.pBits + y * lr.Pitch, 4, w, f);
+                fclose(f);
+            }
+            IDirect3DSurface9_UnlockRect(sys);
+        }
+    }
+    IDirect3DSurface9_Release(sys);
+}

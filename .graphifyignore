@@ -6,3 +6,5 @@ build/
 src/gen/
 installer/
 *.exe
+*.log
+*.txt

@@ -77,3 +77,41 @@ void N_snd_play(void)
     }
     rt_wrap_orig("N_snd_play", NULL)();
 }
+
+/* ---- Direct3D at full size (d3d.c draws it at N x) ----
+   The game's D3D driver lays its screen out at a fixed 320x240 (47b050,
+   GetSize) and shows it by copying that from the back buffer into the
+   middle of the 640x480 primary, or stretching it (47b0a0) - for the 3D
+   cards of 1997.  The DirectDraw driver's GetSize returns its real size,
+   this + 0x20 (640x480): so does the D3D driver now, and the frame is
+   shown whole, through d3d.c's N x picture. */
+void N_d3d_getsize(void)
+{
+    if (getenv(ENV("D3D320"))) { rt_wrap_orig("N_d3d_getsize", NULL)(); return; }   /* test: the original 320x240 */
+    static int n;
+    if (n++ < 5) rt_log("d3d GetSize %dx%d ra %08x\n", RD16(cpu.r[R_ECX] + 0x20), RD16(cpu.r[R_ECX] + 0x22), RD32(cpu.r[R_ESP]));
+    RET(cpu.r[R_ECX] + 0x20, 0);
+}
+void d3d_show(u32 back, u32 primary);
+void N_d3d_show(void)
+{
+    if (getenv(ENV("D3D320"))) { rt_wrap_orig("N_d3d_show", NULL)(); return; }
+    u32 self = cpu.r[R_ECX];
+    static int n;
+    if (n++ < 3 || !(n % 300)) rt_log("d3d show back %08x primary %08x zoom shift %u\n", RD32(self + 0x9c), RD32(self + 0x98), RD32(0x521ef8u));
+    d3d_show(RD32(self + 0x9c), RD32(self + 0x98));
+    cpu.r[R_ECX] = self;
+    guest_call(0x47b140u, 0);      /* the original then clears the back buffer's z (viewport Clear) */
+    RET(0, 0);
+}
+
+/* DEBUG (SENT_D3DDEBUG): 47d6e0 = the D3D driver's "software drawing" switch
+   (this + 0x12208: 1 = the game's own rasteriser, 0 = Direct3D) */
+void N_d3d_setsw(void)
+{
+    static int dbgsw = -1, n;
+    if (dbgsw < 0) dbgsw = getenv(ENV("D3DDEBUG")) != NULL;
+    if (dbgsw && n++ < 80) rt_log("d3d software=%u (was %u) ra %08x %08x\n", RD32(cpu.r[R_ESP] + 4), RD32(cpu.r[R_ECX] + 0x12208),
+                                RD32(cpu.r[R_ESP]), RD32(cpu.r[R_ESP] + 0x10));
+    rt_wrap_orig("N_d3d_setsw", NULL)();
+}

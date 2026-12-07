@@ -119,7 +119,10 @@ void reg_init(void)
             char p[600];
             snprintf(p, sizeof p, "%s%s", base, def[i].sub);
             Key *k = key_find(p, 1);
-            if (val_find(k, def[i].name, 0)) continue;
+            /* "Running" is 1 while the game runs; left at 1 (a crash, a killed
+               test run) the next start falls back to its safe 320x240 GDI
+               window and ignores the display switches: always start clean */
+            if (val_find(k, def[i].name, 0) && strcmp(def[i].name, "Running")) continue;
             if (def[i].str) val_set(k, def[i].name, 1 /* REG_SZ */, def[i].str, (u32)strlen(def[i].str) + 1);
             else val_set(k, def[i].name, 4 /* REG_DWORD */, &def[i].dw, 4);
         }

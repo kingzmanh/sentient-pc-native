@@ -2,3 +2,6 @@
 49e060 N_voice_scan wrap
 49d250 N_snd_play wrap
 408b40 N_base_dtor wrap
+# Direct3D at full size (src/rt/sentient_game.c)
+47b0a0 N_d3d_show wrap
+47d6e0 N_d3d_setsw wrap

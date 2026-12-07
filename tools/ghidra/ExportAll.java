@@ -13,6 +13,25 @@ public class ExportAll extends GhidraScript {
     public void run() throws Exception {
         String out = getScriptArgs()[0];
         new File(out).mkdirs();
+        // optional 2nd arg: a file of hex entry addresses (the recompiler's
+        // function list: vtable-only methods Ghidra's analysis did not find)
+        if (getScriptArgs().length > 1) {
+            BufferedReader er = new BufferedReader(new FileReader(getScriptArgs()[1]));
+            String line;
+            int made = 0;
+            while ((line = er.readLine()) != null) {
+                line = line.trim();
+                if (line.isEmpty()) continue;
+                Address a = toAddr(Long.parseLong(line, 16));
+                if (getFunctionAt(a) != null) continue;
+                Function in = getFunctionContaining(a);
+                if (in != null && !in.getEntryPoint().equals(a)) continue;   // inside a known function
+                disassemble(a);
+                if (createFunction(a, null) != null) made++;
+            }
+            er.close();
+            println("created " + made + " functions from the entry list");
+        }
         DecompInterface di = new DecompInterface();
         di.openProgram(currentProgram);
         PrintWriter list = new PrintWriter(new FileWriter(out + "/functions.tsv"));

@@ -174,7 +174,8 @@ void api_DeleteObject(void)
     int gpal_free(u32 h);
     if (gpal_free(ARG(0))) RET(1, 1);
     GObj *o = obj_get(ARG(0));
-    if (o && o->kind != 4) { DeleteObject(o->h); o->used = 0; }
+    if (o && o->kind == 5) { gfree(o->color); o->used = 0; }
+    else if (o && o->kind != 4) { DeleteObject(o->h); o->used = 0; }
     RET(1, 1);
 }
 void api_GetObjectType(void) { GObj *o = obj_get(ARG(0)); RET(o ? (o->kind == 1 ? OBJ_FONT : o->kind == 2 ? OBJ_BRUSH : OBJ_PEN) : 0, 1); }
@@ -189,6 +190,24 @@ void api_GetObjectA(void)
     RET(n, 3);
 }
 
+/* CreateDIBSection(dc, bmi, usage, &bits, section, offset): the pixels are
+   guest memory the game draws into itself (Sentient's small GDI window,
+   shown only until its DirectDraw / Direct3D driver takes over; BitBlt of
+   it shows nothing). */
+void api_CreateDIBSection(void)
+{
+    u32 bi = ARG(1);
+    s32 w = (s32)RD32(bi + 4), h = (s32)RD32(bi + 8);
+    u32 bpp = RD16(bi + 14);
+    if (h < 0) h = -h;
+    u32 pitch = ((u32)w * bpp / 8 + 3) & ~3u, size = pitch * (u32)h;
+    u32 bits = gmalloc(size ? size : 4);
+    memset(MEM + bits, 0, size);
+    if (ARG(3)) WR32(ARG(3), bits);
+    rt_log("CreateDIBSection %dx%d %u-bit -> %08x\n", w, h, bpp, bits);
+    RET(obj_new(5, NULL, bits), 6);
+}
+
 /* SelectObject(dc, obj): returns the previous guest handle of that kind */
 void api_SelectObject(void)
 {
@@ -196,6 +215,7 @@ void api_SelectObject(void)
     GDC *d = dc_get(ARG(0));
     HDC h = host_dc(ARG(0));
     if (!o) RET(0, 2);
+    if (o->kind == 5) { static u32 prev_bmp; u32 p = prev_bmp ? prev_bmp : obj_new(4, GetStockObject(DEFAULT_PALETTE), 0); prev_bmp = ARG(1); RET(p, 2); }   /* DIB section */
     u32 prev = 0;
     SelectObject(h, o->h);
     if (d) {

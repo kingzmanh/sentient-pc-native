@@ -413,9 +413,22 @@ void present_dest_rect(int cw, int ch, int *dx, int *dy, int *dw, int *dh)
     if (*dh < 1) *dh = 1;
 }
 
+/* d3d.c draws the game's Direct3D on this device (created hidden too) */
+IDirect3DDevice9 *present_device(void)
+{
+    if (!d3d_ok) d3d_ok = d3d_init();
+    return d3d_ok ? dev : NULL;
+}
+
 /* returns 0 when Direct3D is not available (window.c falls back to GDI) */
 int present_rgb(const u32 *pix, int sw, int sh)
 {
+    /* a Direct3D frame (d3d.c): its N x render target is the picture */
+    extern int d3d_use_frame;
+    IDirect3DTexture9 *d3d_frame_tex(int *w, int *h);
+    int tw = 0, th = 0;
+    IDirect3DTexture9 *d3d_tex = d3d_use_frame ? d3d_frame_tex(&tw, &th) : NULL;
+    if (d3d_tex) { sw = tw; sh = th; }
     /* the shape of the picture: 640x480 (or N x of it) is 4:3; anything else as it is */
     if (sw * 3 == sh * 4) { pic_w = 640; pic_h = 480; } else { pic_w = sw; pic_h = sh; }
     if (!d3d_ok) {
@@ -449,7 +462,7 @@ int present_rgb(const u32 *pix, int sw, int sh)
     int uw = opt_scale ? 640 * opt_scale : dw, uh = opt_scale ? 640 * opt_scale * pic_h / pic_w : dh;
     if (!ensure_targets(uw, uh, sw, sh)) return 1;
     D3DLOCKED_RECT lr;
-    if (SUCCEEDED(IDirect3DTexture9_LockRect(src_tex, 0, &lr, NULL, D3DLOCK_DISCARD))) {
+    if (!d3d_tex && SUCCEEDED(IDirect3DTexture9_LockRect(src_tex, 0, &lr, NULL, D3DLOCK_DISCARD))) {
         for (int y = 0; y < sh; y++) memcpy((u8 *)lr.pBits + y * lr.Pitch, pix + y * sw, sw * 4);
         IDirect3DTexture9_UnlockRect(src_tex, 0);
     }
@@ -465,9 +478,9 @@ int present_rgb(const u32 *pix, int sw, int sh)
         IDirect3DDevice9_SetRenderState(dev, D3DRS_LIGHTING, FALSE);
         IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
         IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-        IDirect3DTexture9 *cur = src_tex;
+        IDirect3DTexture9 *cur = d3d_tex ? d3d_tex : src_tex;
         D3DVIEWPORT9 vs = {0, 0, (DWORD)sw, (DWORD)sh, 0, 1};
-        if (opt_fxaa && ps_fxaa && aa_surf) {
+        if (opt_fxaa && ps_fxaa && aa_surf && !d3d_tex) {
             IDirect3DDevice9_SetRenderTarget(dev, 0, aa_surf);
             blit(cur, sw, sh, ps_fxaa, vs, 1);
             cur = aa_tex;
@@ -477,7 +490,8 @@ int present_rgb(const u32 *pix, int sw, int sh)
         float k[4] = {(float)uw / sw, (float)uh / sh, 0, 0};
         int fit = uw != dw || uh != dh;   /* the upscaled picture is fitted to the window (linear) */
         IDirect3DDevice9_SetPixelShaderConstantF(dev, 2, k, 1);
-        if (opt_filter == 5 && ps_easu) blit(cur, sw, sh, ps_easu, vu, 0);
+        if (d3d_tex && sw >= (int)uw) blit(cur, sw, sh, ps_copy, vu, 1);   /* N x 3D: already sharp, only scaled down */
+        else if (opt_filter == 5 && ps_easu) blit(cur, sw, sh, ps_easu, vu, 0);
         else if (opt_filter == 4 && ps_xbr) blit(cur, sw, sh, ps_xbr, vu, 0);
         else if (opt_filter == 2 && ps_bicubic) blit(cur, sw, sh, ps_bicubic, vu, 1);
         else if (opt_filter == 3 && ps_sharpbil) blit(cur, sw, sh, ps_sharpbil, vu, 1);
@@ -493,7 +507,7 @@ int present_rgb(const u32 *pix, int sw, int sh)
     } else {
         IDirect3DDevice9_Clear(dev, 1, &all, D3DCLEAR_TARGET, 0, 1, 0);
         IDirect3DSurface9 *s = NULL;
-        IDirect3DTexture9_GetSurfaceLevel(src_tex, 0, &s);
+        IDirect3DTexture9_GetSurfaceLevel(d3d_tex ? d3d_tex : src_tex, 0, &s);
         RECT r = {dx, dy, dx + dw, dy + dh};
         IDirect3DDevice9_StretchRect(dev, s, NULL, bb, &r, opt_filter ? D3DTEXF_LINEAR : D3DTEXF_POINT);
         IDirect3DSurface9_Release(s);

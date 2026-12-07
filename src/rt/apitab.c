@@ -18,6 +18,7 @@ void api_ClipCursor(void);
 void api_CopyFileA(void);
 void api_CopyRect(void);
 void api_CreateCompatibleDC(void);
+void api_CreateDIBSection(void);
 void api_CreateDirectoryA(void);
 void api_CreateFileMappingA(void);
 void api_CreateFontIndirectA(void);
@@ -35,6 +36,7 @@ void api_DeleteObject(void);
 void api_DestroyCursor(void);
 void api_DestroyWindow(void);
 void api_DirectDrawCreate(void);
+void api_DirectDrawEnumerateA(void);
 void api_DirectInputCreateA(void);
 void api_DirectSoundCreate(void);
 void api_DispatchMessageA(void);
@@ -318,6 +320,7 @@ const ApiEnt api_tab_rt[] = {
     {"CopyFileA", api_CopyFileA},
     {"CopyRect", api_CopyRect},
     {"CreateCompatibleDC", api_CreateCompatibleDC},
+    {"CreateDIBSection", api_CreateDIBSection},
     {"CreateDirectoryA", api_CreateDirectoryA},
     {"CreateFileMappingA", api_CreateFileMappingA},
     {"CreateFontIndirectA", api_CreateFontIndirectA},
@@ -335,6 +338,7 @@ const ApiEnt api_tab_rt[] = {
     {"DestroyCursor", api_DestroyCursor},
     {"DestroyWindow", api_DestroyWindow},
     {"DirectDrawCreate", api_DirectDrawCreate},
+    {"DirectDrawEnumerateA", api_DirectDrawEnumerateA},
     {"DirectInputCreateA", api_DirectInputCreateA},
     {"DirectSoundCreate", api_DirectSoundCreate},
     {"DispatchMessageA", api_DispatchMessageA},

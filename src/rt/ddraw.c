@@ -43,11 +43,36 @@ static Surf *surfs[MAXS];
 static Pal *pals[64];
 static u32 vt_dd, vt_dd2, vt_surf, vt_pal, vt_clip;
 static Surf *primary;
-static u32 obj_dd, obj_dd2;
+static u32 obj_dd, obj_dd2, obj_dd3d;   /* obj_dd3d: the "3D accelerator" DirectDrawEnumerate offers */
 static int mode_bpp = 8;
 static u32 cur_pal[256];
 
 static Surf *S(u32 obj) { if (!obj) return NULL; u32 i = RD32(obj + 4); return (i < MAXS && surfs[i] && surfs[i]->obj == obj) ? surfs[i] : NULL; }
+
+/* d3d.c: Direct3D on these surfaces */
+u32 d3d_object(void);
+u32 d3d_surface_qi(u32 surf, u32 iid);
+void d3d_surface_read(u32 obj);
+void d3d_surface_written(u32 obj);
+int d3d_flip(u32 back_obj);
+void d3d_after_flip(void);
+void d3d_surface_released(u32 obj);
+int d3d_use_frame;     /* present.c: show d3d.c's N x picture for this frame */
+int dd_surf_info(u32 obj, u32 *mem, int *w, int *h, int *pitch, int *bpp)
+{
+    Surf *s = S(obj);
+    if (!s) return 0;
+    *mem = s->mem; *w = s->w; *h = s->h; *pitch = s->pitch; *bpp = s->bpp;
+    return 1;
+}
+int dd_surf_index(u32 obj) { return S(obj) ? (int)RD32(obj + 4) : 0; }
+int dd_surf_colorkey(u32 obj, u32 *lo, u32 *hi)
+{
+    Surf *s = S(obj);
+    if (!s || !s->ck_on) return 0;
+    *lo = s->ck_lo; *hi = s->ck_hi;
+    return 1;
+}
 static Pal *P(u32 obj) { if (!obj) return NULL; u32 i = RD32(obj + 4); return (i < 64 && pals[i] && pals[i]->obj == obj) ? pals[i] : NULL; }
 
 /* drawing into the primary (Blt / BltFast / Unlock) can happen hundreds of
@@ -87,6 +112,14 @@ static void present_now(void)
         present_frame(MEM + primary->mem, primary->pitch, cur_pal);
     }
     thr_yield();
+}
+
+/* d3d.c: show its N x picture now (the game showed its Direct3D frame) */
+void dd_present_d3d(void)
+{
+    d3d_use_frame = 1;
+    present_now();
+    d3d_use_frame = 0;
 }
 
 /* frame pacing: a Flip with DDFLIP_WAIT waited for the 60 Hz vertical blank */
@@ -133,7 +166,9 @@ static void dd_QueryInterface(void)
     u32 iid = ARG(1);
     /* IID_IDirectDraw2 = B3A6F3E0-2B43-11CF-A2DE-00AA00B93356 */
     if (RD32(iid) == 0xb3a6f3e0u) { WR32(ARG(2), obj_dd2); RET(DD_OK, 3); }
-    WR32(ARG(2), obj_dd);
+    /* IID_IDirect3D = 3BBA0080-2421-11CF-A31A-00AA00B93356 (d3d.c) */
+    if (RD32(iid) == 0x3bba0080u) { WR32(ARG(2), d3d_object()); RET(DD_OK, 3); }
+    WR32(ARG(2), ARG(0) == obj_dd3d ? obj_dd3d : obj_dd);
     RET(DD_OK, 3);
 }
 static void dd_AddRef(void) { RET(2, 1); }
@@ -162,6 +197,9 @@ static void dd_GetCaps(void)
         u32 n = RD32(c);
         if (n > 4 && n < 0x200) memset(MEM + c + 4, 0, n - 4);
         WR32(c + 4, 0x00000040u | 0x00000400u | 0x00400000u | 0x00000200u);   /* BLT, BLTCOLORFILL, COLORKEY, BLTSTRETCH */
+        /* the 3D device: DDCAPS_3D and no stretching - Sentient then renders
+           Direct3D straight into a 640x480 flip chain (else 320x240 stretched) */
+        if (ARG(0) == obj_dd3d) WR32(c + 4, 0x00000001u | 0x00000040u | 0x00000400u | 0x00400000u);
         WR32(c + 8, 0);
         WR32(c + 12, 0x00000200u);    /* dwCKeyCaps: SRCBLT */
         WR32(c + 0x3c, 8 << 20);      /* dwVidMemTotal */
@@ -279,7 +317,14 @@ static void dd_ok3(void) { RET(DD_OK, 3); }
 static void dd_ok4(void) { RET(DD_OK, 4); }
 
 /* ---------------- IDirectDrawSurface ---------------- */
-static void s_QueryInterface(void) { Surf *s = S(ARG(0)); if (s) s->refs++; WR32(ARG(2), ARG(0)); RET(DD_OK, 3); }
+static void s_QueryInterface(void)
+{
+    Surf *s = S(ARG(0));
+    u32 d = s ? d3d_surface_qi(ARG(0), ARG(1)) : 0;   /* Direct3D device / texture (d3d.c) */
+    if (s) s->refs++;
+    WR32(ARG(2), d ? d : ARG(0));
+    RET(DD_OK, 3);
+}
 static void s_AddRef(void) { Surf *s = S(ARG(0)); if (s) s->refs++; RET(s ? s->refs : 0, 1); }
 /* A released surface stays usable for a while: the movie player's thread
    can still lock the old primary after the game has dropped it (on Windows
@@ -306,7 +351,8 @@ static void s_Release(void)
     if (s->refs <= 0) RET(0, 1);   /* already released (kept alive above) */
     if (--s->refs > 0) RET(s->refs, 1);
     if (s == primary) primary = NULL;
-    if (s->back) surf_free(s->back);
+    d3d_surface_released(ARG(0));
+    if (s->back) { d3d_surface_released(s->back->obj); surf_free(s->back); }
     surf_free(s);
     RET(0, 1);
 }
@@ -349,9 +395,11 @@ static void s_BltFast(void)
 {
     Surf *d = S(ARG(0)), *s = S(ARG(3));
     if (!d || !s) RET(DDERR_INVALIDPARAMS, 6);
+    d3d_surface_read(ARG(3));
     int sx, sy, w, h;
     read_rect(ARG(4), &sx, &sy, &w, &h, s);
     blit(d, (s32)ARG(1), (s32)ARG(2), s, sx, sy, w, h, (ARG(5) & 1) && s->ck_on);
+    d3d_surface_written(ARG(0));
     if (d == primary) present();
     RET(DD_OK, 6);
 }
@@ -388,6 +436,7 @@ static void s_Blt(void)
     else {
         Surf *s = S(ARG(2));
         if (!s) RET(DDERR_INVALIDPARAMS, 6);
+        d3d_surface_read(ARG(2));
         int sx, sy, sw, sh;
         read_rect(ARG(3), &sx, &sy, &sw, &sh, s);
         int keyed = (flags & 0x8000) && s->ck_on;
@@ -412,6 +461,7 @@ static void s_Blt(void)
             }
         }
     }
+    d3d_surface_written(ARG(0));
     if (d == primary) present();
     RET(DD_OK, 6);
 }
@@ -420,11 +470,15 @@ static void s_Flip(void)
 {
     Surf *s = S(ARG(0));
     if (s && s->back) {
+        int hi = d3d_flip(s->back->obj);    /* Direct3D's back buffer: its N x picture is shown */
         u32 m = s->mem;
         s->mem = s->back->mem;
         s->back->mem = m;
+        if (hi) d3d_after_flip();
         if (!(ARG(2) & 0x8)) vsync_wait();   /* not DDFLIP_NOVSYNC */
+        d3d_use_frame = hi;
         present_now();
+        d3d_use_frame = 0;
     }
     RET(DD_OK, 3);
 }
@@ -463,6 +517,7 @@ static void s_Lock(void)
 {
     Surf *s = S(ARG(0));
     if (!s) RET(DDERR_INVALIDPARAMS, 5);
+    d3d_surface_read(ARG(0));
     u32 p = s->mem;
     if (ARG(1)) p += (s32)RD32(ARG(1) + 4) * s->pitch + (s32)RD32(ARG(1)) * (s->bpp / 8);
     fill_desc(s, ARG(2), p);
@@ -477,6 +532,7 @@ static void s_Lock(void)
 static void s_Unlock(void)
 {
     Surf *s = S(ARG(0));
+    if (s) d3d_surface_written(ARG(0));
     if (s && s == primary) present();
     RET(DD_OK, 2);
 }
@@ -533,6 +589,7 @@ static void s_GetDC(void)
 {
     Surf *s = S(ARG(0));
     if (!s) RET(DDERR_INVALIDPARAMS, 2);
+    d3d_surface_read(ARG(0));
     const u32 *pal = s->pal ? s->pal->rgb : (primary && primary->pal ? primary->pal->rgb : cur_pal);
     s->dc = gdi_surface_dc(s->mem, s->w, s->h, s->pitch, s->bpp, pal);
     WR32(ARG(1), s->dc);
@@ -541,7 +598,7 @@ static void s_GetDC(void)
 static void s_ReleaseDC(void)
 {
     Surf *s = S(ARG(0));
-    if (s && s->dc) { gdi_surface_release(s->dc); s->dc = 0; if (s == primary) present(); }
+    if (s && s->dc) { gdi_surface_release(s->dc); s->dc = 0; d3d_surface_written(ARG(0)); if (s == primary) present(); }
     RET(DD_OK, 2);
 }
 static void s_SetClipper(void) { RET(DD_OK, 2); }
@@ -628,7 +685,7 @@ static void init_vtables(void)
     (void)dd_ok1;
 }
 
-/* DirectDrawCreate(guid, lplpDD, outer) */
+/* DirectDrawCreate(guid, lplpDD, outer): guid = the 3D device's (DirectDrawEnumerateA) */
 void api_DirectDrawCreate(void)
 {
     if (!vt_dd) init_vtables();
@@ -637,8 +694,23 @@ void api_DirectDrawCreate(void)
         WR32(obj_dd, vt_dd);
         obj_dd2 = gmalloc(8);
         WR32(obj_dd2, vt_dd2);
+        obj_dd3d = gmalloc(8);
+        WR32(obj_dd3d, vt_dd);
     }
-    WR32(ARG(1), obj_dd);
-    rt_log("DirectDrawCreate\n");
+    u32 g = ARG(0);
+    WR32(ARG(1), g > 1 && RD32(g) == 0x5e17e470u ? obj_dd3d : obj_dd);
+    rt_log("DirectDrawCreate%s\n", RD32(ARG(1)) == obj_dd3d ? " (3D device)" : "");
     RET(DD_OK, 3);
+}
+
+/* DirectDrawEnumerateA(cb, ctx): the display, then a 3D device (like a
+   Voodoo card) - cb(guid, description, driver name, ctx) */
+void api_DirectDrawEnumerateA(void)
+{
+    u32 g = gmalloc(16);
+    static const u8 GUID_3D[16] = { 0x70, 0xe4, 0x17, 0x5e, 0x7a, 0x52, 0xd0, 0x11, 0x8a, 0x3c, 0x00, 0x00, 0x00, 0x53, 0x45, 0x4e };
+    memcpy(MEM + g, GUID_3D, 16);
+    if (guest_call(ARG(0), 4, 0, gstrdup("Primary Display Driver"), gstrdup("display"), ARG(1)))
+        guest_call(ARG(0), 4, g, gstrdup("PC Native 3D"), gstrdup("pcnative3d"), ARG(1));
+    RET(DD_OK, 2);
 }

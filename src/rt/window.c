@@ -237,6 +237,12 @@ static void save_shot(u32 t)
     snprintf(dir, sizeof dir, "%s\\shots", rt_exe_dir);
     CreateDirectoryA(dir, NULL);
     snprintf(p, sizeof p, "%s\\shot_%06u.bmp", dir, t);
+    if (getenv(ENV("HISHOT"))) {   /* test switch: also the Direct3D N x render target (d3d.c) */
+        void d3d_shot(const char *path);
+        char hp[780];
+        snprintf(hp, sizeof hp, "%s\\hishot_%06u.bmp", dir, t);
+        d3d_shot(hp);
+    }
     if (getenv(ENV("SHOTOUT")) && d3d_ok) {
         present_rgb(frame, fw, fh);
         present_shot(p);
