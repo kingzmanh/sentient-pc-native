@@ -431,6 +431,8 @@ int present_rgb(const u32 *pix, int sw, int sh)
     int tw = 0, th = 0;
     IDirect3DTexture9 *d3d_tex = d3d_use_frame ? d3d_frame_tex(&tw, &th) : NULL;
     if (d3d_tex) { sw = tw; sh = th; }
+    if (getenv(ENV("PRESENTDEBUG"))) rt_log("present %u: %s %dx%d from %p %p\n", now_ms(), d3d_tex ? "d3d" : d3d_use_frame ? "d3d(none)" : "frame", sw, sh,
+                                            __builtin_return_address(0), __builtin_extract_return_addr(__builtin_return_address(0)));
     /* the shape of the picture: 640x480 (or N x of it) is 4:3; anything else as it is */
     if (sw * 3 == sh * 4) { pic_w = 640; pic_h = 480; } else { pic_w = sw; pic_h = sh; }
     if (!d3d_ok) {
@@ -478,6 +480,19 @@ int present_rgb(const u32 *pix, int sw, int sh)
         IDirect3DDevice9_SetRenderState(dev, D3DRS_ZENABLE, FALSE);
         IDirect3DDevice9_SetRenderState(dev, D3DRS_CULLMODE, D3DCULL_NONE);
         IDirect3DDevice9_SetRenderState(dev, D3DRS_LIGHTING, FALSE);
+        /* the device is shared with the game's Direct3D (d3d.c): its blending,
+           alpha test and fog must not reach these blits (the red radiation
+           flash left blending on and every software frame came out black) */
+        IDirect3DDevice9_SetRenderState(dev, D3DRS_ALPHABLENDENABLE, FALSE);
+        IDirect3DDevice9_SetRenderState(dev, D3DRS_ALPHATESTENABLE, FALSE);
+        IDirect3DDevice9_SetRenderState(dev, D3DRS_FOGENABLE, FALSE);
+        IDirect3DDevice9_SetRenderState(dev, D3DRS_ZWRITEENABLE, FALSE);
+        IDirect3DDevice9_SetRenderState(dev, D3DRS_STENCILENABLE, FALSE);
+        IDirect3DDevice9_SetRenderState(dev, D3DRS_SCISSORTESTENABLE, FALSE);
+        IDirect3DDevice9_SetRenderState(dev, D3DRS_COLORWRITEENABLE, 0xf);
+        IDirect3DDevice9_SetRenderState(dev, D3DRS_SPECULARENABLE, FALSE);
+        IDirect3DDevice9_SetRenderState(dev, D3DRS_FILLMODE, D3DFILL_SOLID);
+        IDirect3DDevice9_SetDepthStencilSurface(dev, NULL);
         IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
         IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
         IDirect3DTexture9 *cur = d3d_tex ? d3d_tex : src_tex;
@@ -769,11 +784,11 @@ static void set_client_size(int w, int h)
 }
 
 static const char *controls_text =
-    "Cursor keys: walk / turn.   Right mouse button (held): look around.\n"
-    "Left click: talk to people, open doors, use things.\n"
-    "C: the hand cursor (pick objects, use the inventory).   Enter: select.\n"
-    "Esc: skip a movie / the game's menu (save, load, options, quit).\n"
-    "The keys can be changed in the game's own Control menu.\n\n"
+    "W A S D (or the cursor keys): walk / turn.   Right mouse button (held): look around.\n"
+    "Page Up / Page Down: look up / down.   , and . : sidestep left / right.\n"
+    "Left click: talk to people, open doors, use things.   Space: open door / access.\n"
+    "C: the hand cursor.   Enter: select / talk.   H / X: happy / sad face (X = the game's S).\n"
+    "P: pause, then Enter: the game's menu (save, load, options, quit).   Esc: skip a movie / cancel.\n\n"
     "Alt+Enter: fullscreen / window.\n"
     "The menu bar (Video, View, Help) is shown in window mode.";
 static const char *about_text =

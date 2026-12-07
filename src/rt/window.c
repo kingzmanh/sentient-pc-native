@@ -46,14 +46,17 @@ static u8 wasd_down[256];
 static int wasd_held;
 static void wasd_map(WPARAM *wp, LPARAM *lp, int down)
 {
-    static const struct { u8 vk, to, sc; } m[] = { {'W', VK_UP, 0x48}, {'A', VK_LEFT, 0x4b}, {'S', VK_DOWN, 0x50}, {'D', VK_RIGHT, 0x4d} };
-    for (int i = 0; i < 4; i++) {
+    /* WASD = the arrow keys; X = the game's own S key (Sentient: S = sad
+       face in conversations, now "back") */
+    static const struct { u8 vk, to, sc, ext; } m[] = { {'W', VK_UP, 0x48, 1}, {'A', VK_LEFT, 0x4b, 1}, {'S', VK_DOWN, 0x50, 1},
+                                                        {'D', VK_RIGHT, 0x4d, 1}, {'X', 'S', 0x1f, 0} };
+    for (int i = 0; i < 5; i++) {
         if (*wp != m[i].vk) continue;
         if (down && !wasd_down[m[i].vk] && game_wasd_active()) { wasd_down[m[i].vk] = 1; wasd_held++; }
         if (!wasd_down[m[i].vk]) return;
         if (!down) { wasd_down[m[i].vk] = 0; if (wasd_held) wasd_held--; }
         *wp = m[i].to;
-        *lp = (*lp & ~(LPARAM)0x01ff0000) | ((LPARAM)m[i].sc << 16) | (1 << 24);
+        *lp = (*lp & ~(LPARAM)0x01ff0000) | ((LPARAM)m[i].sc << 16) | (m[i].ext ? (1 << 24) : 0);
         return;
     }
 }
@@ -71,6 +74,7 @@ u32 g_wndproc;
 int quit_requested;
 static HWND hwnd;
 static int hidden, cursor_hidden, game_cursor_hidden, in_menu;
+static int look_on, look_gx, look_gy, look_px, look_py;   /* right-button look (see look_begin) */
 static int guest_cursor_count = 0;
 static u8 keys[256];
 static u32 t0;
@@ -163,9 +167,44 @@ static void host_mouse(UINT m, WPARAM wp, int gx, int gy)
     int cx = x + gx * w / 640, cy = y + gy * h / 480;
     host_proc(hwnd, m, wp, MAKELPARAM(cx, cy));
 }
+/* test switch SENT_DRAG=ms,dx,dy,steps: hold the right button at the middle
+   of the picture and move the pointer dx,dy host pixels in steps (one per
+   frame), through the host window like a real mouse */
+static void drag_poll(u32 t)
+{
+    static int st = -1, at, dx, dy, steps, k, cx, cy;
+    if (st < 0) {
+        st = 0;
+        const char *e = getenv(ENV("DRAG"));
+        if (!e || sscanf(e, "%d,%d,%d,%d", &at, &dx, &dy, &steps) != 4) st = 3;
+    }
+    if (st == 3 || (int)t < at) return;
+    RECT r;
+    GetClientRect(hwnd, &r);
+    if (st == 0) {
+        cx = r.right / 2; cy = r.bottom / 2;
+        host_proc(hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(cx, cy));
+        host_proc(hwnd, WM_RBUTTONDOWN, MK_RBUTTON, MAKELPARAM(cx, cy));
+        st = 1; k = 0;
+        rt_log("drag: right button down at %d,%d\n", cx, cy);
+    } else if (st == 1) {
+        if ((int)t < at + (k + 1) * 33) return;   /* one step per frame */
+        k++;
+        host_proc(hwnd, WM_MOUSEMOVE, MK_RBUTTON, MAKELPARAM(cx + dx * k / steps, cy + dy * k / steps));
+        rt_log("drag %d: look %d delta %d,%d yaw %d pitch %d lock %d look_g %d,%d\n", k, (int)RD32(0x501288u), (s16)RD16(0x501290u), (s16)RD16(0x501292u),
+               (int)RD32(0x501294u), (int)RD32(0x501298u), (int)RD32(0x5012f8u), look_gx, look_gy);
+        if (k >= steps) {
+            host_proc(hwnd, WM_RBUTTONUP, 0, MAKELPARAM(cx + dx, cy + dy));
+            st = 3;
+            rt_log("drag: released after %d steps\n", steps);
+        }
+    }
+}
+
 static void script_poll(void)
 {
     u32 t = now_ms() - t0;
+    drag_poll(t);
     while (have_frame && shot_next < nshots && t >= shots[shot_next]) { save_shot(shots[shot_next]); shot_next++; }
     for (int i = 0; i < nev; i++) {
         Ev *e = &evs[i];
@@ -353,6 +392,62 @@ void present_frame32_ext(const u32 *pix, int w, int h, int ext_px)
 void present_frame32(const u32 *pix, int w, int h) { present_frame32_ext(pix, w, h, 0); }
 
 /* ---------------- host window ---------------- */
+/* Right button held = the game's mouse look: the pointer's movement goes to
+   the game 1:1 (a screen pixel = one pixel of its 640x480 screen, as on the
+   original's 640x480 display), not scaled down by a big window (3x slower in
+   fullscreen on 1440p).  The real pointer is held where the button went down
+   and put back where the game's pointer is when it is let go. */
+static int look_on, look_gx, look_gy, look_px, look_py;
+static POINT look_anchor;   /* client position the pointer is held at */
+static int map_mouse(LPARAM lp, u32 *out);
+static void look_begin(LPARAM lp, u32 glp)
+{
+    look_on = 1;
+    look_gx = glp & 0xffff; look_gy = glp >> 16;
+    look_px = (short)LOWORD(lp); look_py = (short)HIWORD(lp);
+    look_anchor.x = look_px; look_anchor.y = look_py;
+    if (!hidden && hwnd) {
+        RECT r;
+        GetClientRect(hwnd, &r);
+        MapWindowPoints(hwnd, NULL, (POINT *)&r, 2);
+        ClipCursor(&r);
+    }
+}
+/* a pointer move while looking: 1 = handled (the game got the new position in *out) */
+static int look_move(LPARAM lp, u32 *out)
+{
+    int cx = (short)LOWORD(lp), cy = (short)HIWORD(lp);
+    int dx = cx - look_px, dy = cy - look_py;
+    look_px = cx; look_py = cy;
+    if (!hidden && hwnd && (cx != look_anchor.x || cy != look_anchor.y)) {
+        POINT a = look_anchor;
+        ClientToScreen(hwnd, &a);
+        SetCursorPos(a.x, a.y);              /* its WM_MOUSEMOVE has dx = dy = 0 */
+        look_px = look_anchor.x; look_py = look_anchor.y;
+    }
+    look_gx += dx; look_gy += dy;
+    if (look_gx < 0) look_gx = 0;
+    if (look_gx > 639) look_gx = 639;
+    if (look_gy < 0) look_gy = 0;
+    if (look_gy > 479) look_gy = 479;
+    *out = (u32)look_gx | ((u32)look_gy << 16);
+    return dx || dy;
+}
+static void look_end(void)
+{
+    look_on = 0;
+    if (!hidden && hwnd) {
+        ClipCursor(NULL);
+        RECT r;
+        GetClientRect(hwnd, &r);
+        int x, y, w, h;
+        dest_rect(r.right, r.bottom, &x, &y, &w, &h);
+        POINT pt = { x + look_gx * w / 640, y + look_gy * h / 480 };
+        ClientToScreen(hwnd, &pt);
+        SetCursorPos(pt.x, pt.y);
+    }
+}
+
 static int map_mouse(LPARAM lp, u32 *out)
 {
     RECT r;
@@ -400,9 +495,15 @@ static LRESULT CALLBACK host_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_KEYUP: wasd_map(&wp, &lp, 0); keys[wp & 0xff] = 0; dik_event(lp, 0); wm_key(WM_KEYUP, (u32)wp, (u32)lp); return 0;
     case WM_MOUSEWHEEL: di_mouse_wheel((short)HIWORD(wp)); return 0;
     case WM_CHAR: if (wasd_held) return 0; wm_key(WM_CHAR, (u32)wp, (u32)lp); return 0;
-    case WM_MOUSEMOVE: map_mouse(lp, &glp); di_motion(glp); wm_mouse(WM_MOUSEMOVE, (u32)wp, glp & 0xffff, glp >> 16); return 0;
+    case WM_MOUSEMOVE:
+        if (look_on) { if (!look_move(lp, &glp)) return 0; }
+        else map_mouse(lp, &glp);
+        di_motion(glp); wm_mouse(WM_MOUSEMOVE, (u32)wp, glp & 0xffff, glp >> 16); return 0;
     case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_MBUTTONDOWN: case WM_MBUTTONUP:
-        map_mouse(lp, &glp);
+        if (look_on) glp = (u32)look_gx | ((u32)look_gy << 16);
+        else map_mouse(lp, &glp);
+        if (m == WM_RBUTTONDOWN && !look_on) look_begin(lp, glp);
+        if (m == WM_RBUTTONUP && look_on) look_end();
         di_motion(glp);
         di_mouse_button(m <= WM_LBUTTONUP ? 0 : m <= WM_RBUTTONUP ? 1 : 2, m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN || m == WM_MBUTTONDOWN);
         if (m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN) { win_input_count++; SetCapture(h); keys[m == WM_LBUTTONDOWN ? VK_LBUTTON : VK_RBUTTON] = 0x80; }
@@ -593,6 +694,11 @@ void api_GetCursorPos(void) { int x, y; wm_get_cursor(&x, &y); WR32(ARG(0), x); 
 void api_SetCursorPos(void)
 {
     int gx = (s32)ARG(0), gy = (s32)ARG(1);
+    if (look_on) {   /* the game centres its pointer for the look: that is where the 1:1 movement starts */
+        look_gx = gx; look_gy = gy;
+        wm_mouse(WM_MOUSEMOVE, 0, gx, gy);
+        RET(1, 2);
+    }
     if (hwnd && !hidden && GetForegroundWindow() == hwnd) {
         RECT r;
         GetClientRect(hwnd, &r);

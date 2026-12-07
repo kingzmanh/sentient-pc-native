@@ -393,8 +393,17 @@ static void b_SetCurrentPosition(void)
 }
 
 static void b_SetFormat(void) { RET(DS_OK, 2); }
-static void b_SetVolume(void) { Buf *b = B(ARG(0)); if (b) { lock(); b->vol = (s32)ARG(1); gains(b); unlock(); } RET(DS_OK, 2); }
-static void b_SetPan(void) { Buf *b = B(ARG(0)); if (b) { lock(); b->pan = (s32)ARG(1); gains(b); unlock(); } RET(DS_OK, 2); }
+/* SENT_VOLDEBUG: volume / pan changes of looping sounds (ambience, music) */
+static int voldbg = -1;
+static void vol_log(Buf *b, const char *what, s32 v)
+{
+    if (voldbg < 0) voldbg = getenv(ENV("VOLDEBUG")) != NULL;
+    if (!voldbg || !b || !b->looping) return;
+    static int n;
+    if (n++ < 3000) rt_log("dsound: %u ms buf %u (%u bytes %d Hz) %s %d from %08x\n", now_ms(), RD32(b->obj + 4), b->size, b->rate, what, v, RD32(cpu.r[R_ESP]));
+}
+static void b_SetVolume(void) { Buf *b = B(ARG(0)); if (b) { if (b->vol != (s32)ARG(1)) vol_log(b, "volume", (s32)ARG(1)); lock(); b->vol = (s32)ARG(1); gains(b); unlock(); } RET(DS_OK, 2); }
+static void b_SetPan(void) { Buf *b = B(ARG(0)); if (b) { if (b->pan != (s32)ARG(1)) vol_log(b, "pan", (s32)ARG(1)); lock(); b->pan = (s32)ARG(1); gains(b); unlock(); } RET(DS_OK, 2); }
 static void b_SetFrequency(void) { Buf *b = B(ARG(0)); if (b) { lock(); b->freq = ARG(1); unlock(); } RET(DS_OK, 2); }
 static void b_Restore(void) { RET(DS_OK, 1); }
 static void b_Initialize(void) { RET(DS_OK, 3); }

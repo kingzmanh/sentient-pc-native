@@ -4,8 +4,20 @@
 
 static int voicedebug(void) { static int v = -1; if (v < 0) v = getenv(ENV("VOICEDEBUG")) != NULL; return v; }
 
-/* window.c: WASD -> arrow keys while this says so (none yet) */
-int game_wasd_active(void) { return 0; }
+/* WASD = the arrow keys (walk, turn) while the game is showing its 3D view:
+   the view's draw (thunk 401d75 -> 405a20) ran in the last 300 ms.  In menus
+   (save names, the Control screen) the letters stay letters. */
+static u32 view_drawn_ms;
+static int view_dbg = -1;
+void N_view_draw(void)
+{
+    view_drawn_ms = now_ms();
+    if (view_dbg < 0) view_dbg = getenv(ENV("VIEWDEBUG")) != NULL;
+    if (view_dbg) { static u32 last; if (now_ms() - last > 1000) { last = now_ms(); rt_log("view draw %u\n", now_ms()); } }
+    rt_wrap_orig("N_view_draw", NULL)();
+}
+/* nothing in Sentient takes typed text (saves are 10 slots): WASD always */
+int game_wasd_active(void) { return 1; }
 
 /* ddraw.c: game-specific presenters (none yet) */
 int movie_present(u32 mem, int pitch) { (void)mem; (void)pitch; return 0; }
@@ -114,4 +126,31 @@ void N_d3d_setsw(void)
     if (dbgsw && n++ < 80) rt_log("d3d software=%u (was %u) ra %08x %08x\n", RD32(cpu.r[R_ESP] + 4), RD32(cpu.r[R_ECX] + 0x12208),
                                 RD32(cpu.r[R_ESP]), RD32(cpu.r[R_ESP] + 0x10));
     rt_wrap_orig("N_d3d_setsw", NULL)();
+}
+
+/* Right-button look.  The game view's event handler 44c540 (thunk 40105f),
+   event 7 = the pointer moved: it STORES the move since the last position
+   in 501290/501292 (consumed and cleared by the player update 4095f0 once a
+   frame), then warps the pointer back to the view's centre.  The next poll
+   reports that warp as a move of 0, which overwrote the real move before the
+   frame used it: nearly all of the look was lost (it felt extremely slow).
+   Here the moves made within a frame add up instead. */
+void N_view_event(void)
+{
+    static int dbg = -1, n;
+    if (dbg < 0) dbg = getenv(ENV("LOOKDEBUG")) != NULL;
+    u32 ev = RD32(cpu.r[R_ESP] + 4);
+    u16 type = RD16(ev);
+    s16 dx0 = (s16)RD16(0x501290u), dy0 = (s16)RD16(0x501292u);
+    u32 pos = RD32(ev + 8);
+    s16 px = (s16)RD16(0x58e830u), py = (s16)RD16(0x58e832u);
+    rt_wrap_orig("N_view_event", NULL)();
+    if (type == 7 && RD32(0x501288u)) {
+        s16 dx = (s16)RD16(0x501290u), dy = (s16)RD16(0x501292u);
+        WR16(0x501290u, (u16)(s16)(dx0 + dx));
+        WR16(0x501292u, (u16)(s16)(dy0 + dy));
+    }
+    if (dbg && (type == 6 || type == 7 || type == 5) && n++ < 200)
+        rt_log("view event %u pos %d,%d prev %d,%d -> delta %d,%d look %u\n", type, (s16)(pos & 0xffff), (s16)(pos >> 16), px, py,
+               (s16)RD16(0x501290u), (s16)RD16(0x501292u), RD32(0x501288u));
 }

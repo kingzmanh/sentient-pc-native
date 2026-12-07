@@ -97,6 +97,9 @@ static void present_now(void)
     present_pending = 0;
     last_present = now_ms();
     if (!primary) return;
+    static int pdbg = -1;
+    if (pdbg < 0) pdbg = getenv(ENV("PRESENTDEBUG")) != NULL;
+    if (pdbg && !d3d_use_frame) rt_log("ddraw present: guest ra %08x %08x %08x\n", RD32(cpu.r[R_ESP]), RD32(cpu.r[R_ESP] + 4), RD32(cpu.r[R_ESP] + 8));
     if (primary->bpp == 16) {
         int movie_present(u32 mem, int pitch);
         if (primary->w == 640 && primary->h == 480 && movie_present(primary->mem, primary->pitch)) hires_layer.valid = 0;   /* movie_hq.c */
@@ -106,10 +109,12 @@ static void present_now(void)
             {
                 /* under Sentient's Direct3D driver the game's picture is the
                    top-left 320x240 (d3d.c sets it; its own frames show N x) */
-                extern int dd_crop_w, dd_crop_h;
+                extern int dd_crop_w, dd_crop_h, dd_crop_x, dd_crop_y;
                 int w = dd_crop_w && dd_crop_w <= primary->w ? dd_crop_w : primary->w;
                 int h = dd_crop_h && dd_crop_h <= primary->h ? dd_crop_h : primary->h;
-                present_frame16(MEM + primary->mem, primary->pitch, w, h);
+                int cx = w < primary->w && dd_crop_x + w <= primary->w ? dd_crop_x : 0;
+                int cy = h < primary->h && dd_crop_y + h <= primary->h ? dd_crop_y : 0;
+                present_frame16(MEM + primary->mem + cy * primary->pitch + cx * 2, primary->pitch, w, h);
             }
         }
     }
@@ -408,11 +413,29 @@ static void s_BltFast(void)
 {
     Surf *d = S(ARG(0)), *s = S(ARG(3));
     if (!d || !s) RET(DDERR_INVALIDPARAMS, 6);
+    static int bdbg = -1, bn;
+    if (bdbg < 0) bdbg = getenv(ENV("PRESENTDEBUG")) != NULL;
+    u32 sum0 = 0;
+    if (bdbg && d == primary) for (int k = 0; k < 320 * 240 && k < s->w * s->h; k += 7) sum0 += RD16(s->mem + (k / 320) * s->pitch + (k % 320) * 2) >> 11;
     d3d_surface_read(ARG(3));
     int sx, sy, w, h;
     read_rect(ARG(4), &sx, &sy, &w, &h, s);
+    if (bdbg && d == primary && bn++ < 60) {
+        u32 sum1 = 0;
+        for (int k = 0; k < 320 * 240 && k < s->w * s->h; k += 7) sum1 += RD16(s->mem + (k / 320) * s->pitch + (k % 320) * 2) >> 11;
+        rt_log("ddraw: BltFast src %08x rect %d,%d %dx%d red-sum before read %u after %u\n", ARG(3), sx, sy, w, h, sum0, sum1);
+    }
     blit(d, (s32)ARG(1), (s32)ARG(2), s, sx, sy, w, h, (ARG(5) & 1) && s->ck_on);
     d3d_surface_written(ARG(0));
+    {   /* the game's software frames under its D3D driver go to the middle of
+           the primary (0x498480), its D3D frames to the top-left (d3d.c):
+           the shown 320x240 follows the last whole picture put there */
+        extern int dd_crop_w, dd_crop_h, dd_crop_x, dd_crop_y;
+        if (d == primary && dd_crop_w && w == dd_crop_w && h == dd_crop_h) { dd_crop_x = (s32)ARG(1); dd_crop_y = (s32)ARG(2); }
+        static int pdbg2 = -1, n2;
+        if (pdbg2 < 0) pdbg2 = getenv(ENV("PRESENTDEBUG")) != NULL;
+        if (pdbg2 && d == primary && n2++ < 40) rt_log("ddraw: BltFast to primary at %d,%d %dx%d from %dx%d surface (crop %dx%d)\n", (s32)ARG(1), (s32)ARG(2), w, h, s->w, s->h, dd_crop_w, dd_crop_h);
+    }
     if (d == primary) present();
     RET(DD_OK, 6);
 }

@@ -46,7 +46,7 @@ IDirect3DDevice9 *present_device(void);
 extern int opt_render;
 
 static int dbg = -1;
-int dd_crop_w, dd_crop_h;   /* ddraw.c: the shown part of the primary (Sentient's D3D driver: 320x240) */
+int dd_crop_w, dd_crop_h, dd_crop_x, dd_crop_y;   /* ddraw.c: the shown part of the primary (Sentient's D3D driver: 320x240) */
 #define DBG(...) do { if (dbg) rt_log(__VA_ARGS__); } while (0)
 
 /* ---------------- objects ---------------- */
@@ -350,7 +350,7 @@ void d3d_show(u32 back, u32 prim)
        frames (movies) go too: that part is what gets shown (dd_crop_w/h) */
     if (dd_surf_info(back, &bm, &bw, &bh, &bp, &bb) && dd_surf_info(prim, &pm, &pw, &ph, &pp, &pb) && bb == pb && pw >= rt_w && ph >= rt_h) {
         int ox = 0, oy = 0;
-        dd_crop_w = rt_w; dd_crop_h = rt_h;
+        dd_crop_w = rt_w; dd_crop_h = rt_h; dd_crop_x = dd_crop_y = 0;
         for (int y = 0; y < rt_h; y++) memcpy(MEM + pm + (oy + y) * pp + ox * pb / 8, MEM + bm + y * bp, rt_w * bb / 8);
     }
     active = 1;
