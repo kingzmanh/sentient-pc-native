@@ -51,6 +51,8 @@ void rt_fatal(const char *fmt, ...)
     vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
     rt_log("FATAL: %s\n", buf);
+    rec_gfx_summary("FATAL: %s", buf);
+    rec_snd_summary("FATAL: %s", buf);
     rt_log("regs: eax=%08x ecx=%08x edx=%08x ebx=%08x esp=%08x ebp=%08x esi=%08x edi=%08x\n",
            cpu.r[0], cpu.r[1], cpu.r[2], cpu.r[3], cpu.r[4], cpu.r[5], cpu.r[6], cpu.r[7]);
     for (int i = 0; i < 16; i++) rt_log(" [esp+%02x]=%08x", i * 4, RD32(cpu.r[4] + i * 4));
@@ -60,11 +62,11 @@ void rt_fatal(const char *fmt, ...)
     if (rt_closing) {
         rt_log("(while closing: exiting quietly)\n");
         reg_save();
-        if (rt_logf) fflush(rt_logf);
+        rec_flush(); if (rt_logf) fflush(rt_logf);
         TerminateProcess(GetCurrentProcess(), 0);
     }
     if (!getenv(ENV("HIDDEN"))) MessageBoxA(NULL, buf, GAME_TITLE, MB_ICONERROR);
-    if (rt_logf) fflush(rt_logf);
+    rec_flush(); if (rt_logf) fflush(rt_logf);
     TerminateProcess(GetCurrentProcess(), 1);
 }
 
@@ -338,7 +340,7 @@ static DWORD WINAPI watchdog(void *p)
     rt_log("watchdog: no clean exit %u ms after the quit time; guest thread %d esp %08x\n", 3000, thr_current(), cpu.r[R_ESP]);
     void thr_dump(void);
     thr_dump();
-    if (rt_logf) fflush(rt_logf);
+    rec_flush(); if (rt_logf) fflush(rt_logf);
     TerminateProcess(GetCurrentProcess(), 3);
     return 0;
 }
@@ -375,6 +377,7 @@ int main(int argc, char **argv)
     void wm_init(void);
     wm_init();
     reg_init();
+    rec_init();
     if (!pe_load(&img_exe)) rt_fatal("cannot load %s from %s\\hd", img_exe.file, rt_root);
 
     /* thread block: fs:[0] = end of the SEH chain, fs:[18h] = self */

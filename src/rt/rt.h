@@ -118,3 +118,15 @@ extern HiresLayer hires_layer;
 /* registry (registry.c) */
 void reg_init(void);
 void reg_save(void);
+
+/* flight recorder (recorder.c): sentient_rec_gfx.txt / sentient_rec_sound.txt */
+extern int rec_on;
+extern u32 rec_frame;
+void rec_init(void);
+void rec_gfx(const char *fmt, ...);
+void rec_snd(const char *fmt, ...);
+void rec_gfx_summary(const char *fmt, ...);
+void rec_snd_summary(const char *fmt, ...);
+void rec_mark(void);
+void rec_flush(void);
+void rec_tick(void);

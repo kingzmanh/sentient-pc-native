@@ -82,12 +82,16 @@ void N_voice_scan(void)
    bank << 16 | sample). */
 void N_snd_play(void)
 {
+    u32 req = RD32(cpu.r[R_ESP] + 4);
     if (voicedebug()) {
-        u32 req = RD32(cpu.r[R_ESP] + 4);
         static int n;
         if (n++ < 200) rt_log("sndplay: this %08x req %08x id %08x [0] %08x [4] %08x ra %08x\n", cpu.r[R_ECX], req, RD32(req + 0x1c), RD32(req), RD32(req + 4), RD32(cpu.r[R_ESP]));
     }
+    u32 id = RD32(req + 0x1c), ra = RD32(cpu.r[R_ESP]);
     rt_wrap_orig("N_snd_play", NULL)();
+    /* recorder: the game asks for a sound (bank << 16 | sample), the voice it got (-1 = none free) */
+    rec_snd("GAME plays sound %02x:%04x (bank %u sample %u) priority %08x mode %u -> voice %d (from %08x)", id >> 16, id & 0xffff, (id >> 16) & 0xff, id & 0xffff,
+            RD32(req), RD32(req + 4), (int)(s16)cpu.r[R_EAX], ra);
 }
 
 /* ---- Direct3D at full size (d3d.c draws it at N x) ----
@@ -153,4 +157,16 @@ void N_view_event(void)
     if (dbg && (type == 6 || type == 7 || type == 5) && n++ < 200)
         rt_log("view event %u pos %d,%d prev %d,%d -> delta %d,%d look %u\n", type, (s16)(pos & 0xffff), (s16)(pos >> 16), px, py,
                (s16)RD16(0x501290u), (s16)RD16(0x501292u), RD32(0x501288u));
+}
+
+/* recorder: 49dec0 = the game sets a playing sound's left / right levels
+   (0-65535, from where the sound is): volume = (max / 65535 - 1) * 4000
+   hundredths of a dB (0 .. -40 dB), pan = (left - right) * 4000 / 65535 */
+void N_snd_levels(void)
+{
+    u32 l = RD32(cpu.r[R_ESP] + 4) & 0xffff, r = RD32(cpu.r[R_ESP] + 8) & 0xffff, v = RD32(cpu.r[R_ESP] + 12), self = cpu.r[R_ECX];
+    u32 mx = l > r ? l : r;
+    rec_snd("GAME levels sound %08x voice %d: left %u right %u (%.0f%% / %.0f%%) -> volume %d pan %d", self, (int)v, l, r, l * 100.0 / 65535, r * 100.0 / 65535,
+            (int)(((int)mx * 5 - 0x4fffb) * 800) / 0xffff, (int)(((int)l - (int)r) * 4000) / 0xffff);
+    rt_wrap_orig("N_snd_levels", NULL)();
 }

@@ -56,7 +56,42 @@ static void gains(Buf *b)
 
 static int frame_bytes(Buf *b) { return b->ch * b->bits / 8; }
 
+static void lock(void);
+static void unlock(void);
 static volatile u32 mixcalls;
+static double rec_sumsq;
+static float rec_peak;
+static u32 rec_clip, rec_frames;
+static volatile float rec_pub_rms, rec_pub_peak;
+static volatile u32 rec_pub_clip, rec_pub_seq;
+static u32 rec_n_status, rec_n_lock;     /* calls counted, not logged one by one */
+static float db(float a) { return a > 1e-6f ? 20.f * log10f(a) : -120.f; }
+/* recorder.c, from the message pump: the 100 ms loudness and what plays */
+void dsound_rec_tick(void)
+{
+    static u32 seq, last_sec;
+    if (rec_pub_seq == seq) return;
+    seq = rec_pub_seq;
+    char list[1400];
+    int k = 0, np = 0;
+    list[0] = 0;
+    lock();
+    for (int i = 0; i < MAXB; i++) {
+        Buf *b = bufs[i];
+        if (!b || !b->playing || b->primary) continue;
+        np++;
+        if (k < (int)sizeof list - 80)
+            k += snprintf(list + k, sizeof list - k, " #%d(vol %d pan %d %uHz%s)", i, b->vol, b->pan, b->freq ? b->freq : (u32)b->rate, b->looping ? " loop" : "");
+    }
+    unlock();
+    rec_snd_summary("OUTPUT loudness %.1f dB, peak %.1f dB%s | %d playing:%s", db(rec_pub_rms), db(rec_pub_peak),
+                    rec_pub_clip ? " CLIPPING" : "", np, list);
+    if (now_ms() - last_sec >= 1000) {
+        last_sec = now_ms();
+        rec_snd_summary("(last second: %u GetStatus, %u Lock calls)", rec_n_status, rec_n_lock);
+        rec_n_status = rec_n_lock = 0;
+    }
+}
 static void mix(void *ud, Uint8 *stream, int len)
 {
     (void)ud;
@@ -103,6 +138,21 @@ static void mix(void *ud, Uint8 *stream, int len)
                 if (adv && d < adv) { b->nf_pending |= 1u << j; nf_any = 1; }
             }
         }
+    }
+    /* recorder: the real output loudness, published every 100 ms */
+    for (int k = 0; k < n * 2; k++) {
+        float v = acc[k];
+        rec_sumsq += (double)v * v;
+        if (v > rec_peak) rec_peak = v;
+        if (-v > rec_peak) rec_peak = -v;
+        if (v > 1.f || v < -1.f) rec_clip++;
+    }
+    rec_frames += n;
+    if (rec_frames >= OUT_RATE / 10) {
+        rec_pub_rms = (float)sqrt(rec_sumsq / (rec_frames * 2.0));
+        rec_pub_peak = rec_peak; rec_pub_clip = rec_clip;
+        rec_pub_seq++;
+        rec_sumsq = 0; rec_peak = 0; rec_clip = 0; rec_frames = 0;
     }
     s16 *o = (s16 *)stream;
     for (int k = 0; k < n * 2; k++) {
@@ -176,7 +226,7 @@ static void ds_CreateSoundBuffer(void)
     u32 flags = RD32(d + 4), bytes = RD32(d + 8), wf = RD32(d + 16);
     Buf *b = buf_new();
     if (!b) RET(0x8878000au, 4);
-    if (flags & 1) { b->primary = 1; rt_log("dsound: primary buffer\n"); }
+    if (flags & 1) { b->primary = 1; rt_log("dsound: primary buffer\n"); rec_snd("create PRIMARY buffer #%u", RD32(b->obj + 4)); }
     else {
         if (wf) { b->ch = RD16(wf + 2); b->rate = RD32(wf + 4); b->bits = RD16(wf + 14); }
         if (b->ch < 1 || b->ch > 2) b->ch = 1;
@@ -186,6 +236,8 @@ static void ds_CreateSoundBuffer(void)
         static int nlog;
         if (nlog++ < 40) rt_log("dsound: buffer %u bytes %d Hz %d-bit %s\n", bytes, b->rate, b->bits, b->ch == 2 ? "stereo" : "mono");
         if (b->bits == 8) memset(MEM + b->mem, 0x80, bytes);
+        rec_snd("create buffer #%u: %u bytes, %d Hz %d-bit %s, flags %x (from %08x)", RD32(b->obj + 4), bytes, b->rate, b->bits,
+                b->ch == 2 ? "stereo" : "mono", flags, RD32(cpu.r[R_ESP]));
     }
     WR32(ARG(2), b->obj);
     RET(DS_OK, 4);
@@ -200,6 +252,7 @@ static void ds_DuplicateSoundBuffer(void)
     if (!b) RET(0x8878000au, 3);
     b->mem = s->mem; b->size = s->size; b->ch = s->ch; b->bits = s->bits; b->rate = s->rate;
     b->shared = s->shared ? s->shared : s;
+    rec_snd("duplicate buffer #%u -> #%u", RD32(s->obj + 4), RD32(b->obj + 4));
     WR32(ARG(2), b->obj);
     RET(DS_OK, 3);
 }
@@ -262,6 +315,7 @@ static void b_Release(void)
     Buf *b = B(ARG(0));
     if (!b) RET(0, 1);
     if (--b->refs > 0) RET(b->refs, 1);
+    rec_snd("release buffer #%u%s", RD32(b->obj + 4), b->playing ? " (was playing)" : "");
     lock();
     bufs[RD32(b->obj + 4)] = NULL;
     unlock();
@@ -322,6 +376,7 @@ static void b_GetFrequency(void) { Buf *b = B(ARG(0)); WR32(ARG(1), b ? (b->freq
 static void b_GetStatus(void)
 {
     Buf *b = B(ARG(0));
+    rec_n_status++;
     lock();
     u32 s = b && b->playing ? (1 | (b->looping ? 4 : 0)) : 0;
     unlock();
@@ -335,6 +390,7 @@ static void b_Lock(void)
     Buf *b = B(ARG(0));
     if (!b || !b->size) RET(DSERR_INVALIDPARAM, 8);
     u32 off = ARG(1), n = ARG(2), flags = ARG(7);
+    rec_n_lock++;
     if (flags & 1) {   /* DSBLOCK_FROMWRITECURSOR */
         u32 fb = frame_bytes(b);
         off = ((u32)b->pos * fb + ((b->freq ? b->freq : (u32)b->rate) / 66) * fb) % b->size;
@@ -358,6 +414,8 @@ static void b_Play(void)
 {
     Buf *b = B(ARG(0));
     if (!b) RET(DSERR_INVALIDPARAM, 4);
+    rec_snd("play buffer #%u%s vol %d pan %d %uHz pos %u (from %08x)", RD32(b->obj + 4), (ARG(3) & 1) ? " LOOPING" : "", b->vol, b->pan,
+            b->freq ? b->freq : (u32)b->rate, (u32)b->pos * frame_bytes(b), RD32(cpu.r[R_ESP]));
     lock();
     b->playing = 1;
     b->looping = ARG(3) & 1;
@@ -368,6 +426,7 @@ static void b_Play(void)
 static void b_Stop(void)
 {
     Buf *b = B(ARG(0));
+    if (b) rec_snd("stop buffer #%u%s", RD32(b->obj + 4), b->playing ? "" : " (was not playing)");
     if (b) {
         void thr_signal(u32 h);
         lock();
@@ -388,11 +447,12 @@ static void b_Stop(void)
 static void b_SetCurrentPosition(void)
 {
     Buf *b = B(ARG(0));
+    if (b) rec_snd("set position buffer #%u to %u", RD32(b->obj + 4), ARG(1));
     if (b && !b->primary) { lock(); b->pos = (double)(ARG(1) / frame_bytes(b)); unlock(); }
     RET(DS_OK, 2);
 }
 
-static void b_SetFormat(void) { RET(DS_OK, 2); }
+static void b_SetFormat(void) { u32 w = ARG(1); if (w) rec_snd("primary SetFormat %u Hz %u-bit %u ch", RD32(w + 4), RD16(w + 14), RD16(w + 2)); RET(DS_OK, 2); }
 /* SENT_VOLDEBUG: volume / pan changes of looping sounds (ambience, music) */
 static int voldbg = -1;
 static void vol_log(Buf *b, const char *what, s32 v)
@@ -402,9 +462,13 @@ static void vol_log(Buf *b, const char *what, s32 v)
     static int n;
     if (n++ < 3000) rt_log("dsound: %u ms buf %u (%u bytes %d Hz) %s %d from %08x\n", now_ms(), RD32(b->obj + 4), b->size, b->rate, what, v, RD32(cpu.r[R_ESP]));
 }
-static void b_SetVolume(void) { Buf *b = B(ARG(0)); if (b) { if (b->vol != (s32)ARG(1)) vol_log(b, "volume", (s32)ARG(1)); lock(); b->vol = (s32)ARG(1); gains(b); unlock(); } RET(DS_OK, 2); }
-static void b_SetPan(void) { Buf *b = B(ARG(0)); if (b) { if (b->pan != (s32)ARG(1)) vol_log(b, "pan", (s32)ARG(1)); lock(); b->pan = (s32)ARG(1); gains(b); unlock(); } RET(DS_OK, 2); }
-static void b_SetFrequency(void) { Buf *b = B(ARG(0)); if (b) { lock(); b->freq = ARG(1); unlock(); } RET(DS_OK, 2); }
+static void b_SetVolume(void) { Buf *b = B(ARG(0)); if (b) { if (b->vol != (s32)ARG(1)) { vol_log(b, "volume", (s32)ARG(1));
+        rec_snd("volume buffer #%u %d -> %d (%.1f dB)%s%s (from %08x)", RD32(b->obj + 4), b->vol, (s32)ARG(1), (s32)ARG(1) / 100.0, b->primary ? " PRIMARY" : "",
+                b->playing ? "" : " (not playing)", RD32(cpu.r[R_ESP])); } lock(); b->vol = (s32)ARG(1); gains(b); unlock(); } RET(DS_OK, 2); }
+static void b_SetPan(void) { Buf *b = B(ARG(0)); if (b) { if (b->pan != (s32)ARG(1)) { vol_log(b, "pan", (s32)ARG(1));
+        rec_snd("pan buffer #%u %d -> %d", RD32(b->obj + 4), b->pan, (s32)ARG(1)); } lock(); b->pan = (s32)ARG(1); gains(b); unlock(); } RET(DS_OK, 2); }
+static void b_SetFrequency(void) { Buf *b = B(ARG(0)); if (b) { if (b->freq != ARG(1)) rec_snd("frequency buffer #%u %u -> %u", RD32(b->obj + 4), b->freq, ARG(1));
+        lock(); b->freq = ARG(1); unlock(); } RET(DS_OK, 2); }
 static void b_Restore(void) { RET(DS_OK, 1); }
 static void b_Initialize(void) { RET(DS_OK, 3); }
 

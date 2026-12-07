@@ -342,8 +342,9 @@ void d3d_show(u32 back, u32 prim)
     sync_2d();
     /* a frame that was only cleared (the game shows two empty ones when its
        driver starts) is not shown: it flashed black over the loading screen */
-    if (!drew) return;
+    if (!drew) { rec_gfx("D3D frame: nothing drawn since the last one - not shown (the picture stays)"); return; }
     drew = 0;
+    rec_gfx("D3D frame shown (device %d, %dx%d at %dx)", i, rt_w, rt_h, N);
     resolve();
     u32 bm, pm; int bw, bh, bp, bb, pw, ph, pp, pb;
     /* the picture into the primary's top-left, where the game's own software
@@ -375,6 +376,7 @@ void d3d_surface_released(u32 obj)
         if (t->surf == obj) {
             if (t->t) { IDirect3DTexture9_Release(t->t); t->t = NULL; }
             t->surf = 0;
+            rec_gfx("D3D texture %d freed with its surface", surf_tex[si]);
             if (t->obj) WR32(t->obj + 4, 0);   /* the old interface now points nowhere */
             t->obj = 0;
         }
@@ -421,6 +423,7 @@ static IDirect3DTexture9 *tex_get(int h)
             IDirect3DTexture9_UnlockRect(t->t, 0);
         }
         t->dirty = 0;
+        rec_gfx("D3D texture %d uploaded %dx%d %d-bit%s", h, w, hh, bpp, t->has_ck ? " colour-keyed" : "");
     }
     return t->t;
 }
@@ -497,9 +500,13 @@ static void apply_states(void)
 }
 
 static int states_dirty = 1;
+static int rc_tris, rc_points, rc_lines, rc_states, rc_tex[8], rc_ntex, rc_blend;   /* recorder: this Execute */
 static void flush_tris(void)
 {
     if (!nidx) return;
+    rc_tris += nidx / 3;
+    if (rs[27]) rc_blend += nidx / 3;
+    if (rs[1] && rc_ntex < 8) { int k = 0; while (k < rc_ntex && rc_tex[k] != (int)rs[1]) k++; if (k == rc_ntex) rc_tex[rc_ntex++] = (int)rs[1]; }
     if (states_dirty) { apply_states(); states_dirty = 0; }
     int minv = 65535, maxv = 0;
     for (int i = 0; i < nidx; i++) { if (idx[i] < minv) minv = idx[i]; if (idx[i] > maxv) maxv = idx[i]; }
@@ -530,6 +537,7 @@ static void set_rs(u32 type, u32 val)
     if (type >= 256) return;
     if (rs[type] == val) return;
     flush_tris();
+    rc_states++;
     rs[type] = val;
     states_dirty = 1;
 }
@@ -545,6 +553,7 @@ static void execute(EB *e)
     set_target();
     states_dirty = 1;
     nidx = 0;
+    rc_tris = rc_points = rc_lines = rc_states = rc_ntex = rc_blend = 0;
     u32 p = base + ioff, end = base + ioff + ilen;
     while (p < end) {
         u32 op = RD8(p), sz = RD8(p + 1), cnt = RD16(p + 2);
@@ -574,6 +583,7 @@ static void execute(EB *e)
             if (states_dirty) { apply_states(); states_dirty = 0; }
             for (u32 i = 0; i < cnt; i++, d += sz) {
                 u32 n = RD16(d), f = RD16(d + 2);
+                rc_points += n;
                 static TLV q[6 * 1024];
                 int k = 0;
                 for (u32 j = 0; j < n && f + j < MAXV; j++) {
@@ -593,6 +603,7 @@ static void execute(EB *e)
             if (states_dirty) { apply_states(); states_dirty = 0; }
             for (u32 i = 0; i < cnt; i++, d += sz) {
                 u32 a = RD16(d), b = RD16(d + 2);
+                rc_lines++;
                 if (a >= MAXV || b >= MAXV) continue;
                 TLV l[2] = { verts[a], verts[b] };
                 for (int k = 0; k < 2; k++) { l[k].x = (l[k].x + 0.5f) * N - 0.5f; l[k].y = (l[k].y + 0.5f) * N - 0.5f; }
@@ -632,6 +643,12 @@ static void execute(EB *e)
     }
     flush_tris();
     IDirect3DDevice9_EndScene(dev);
+    {
+        char tl[64] = "";
+        for (int k = 0; k < rc_ntex; k++) snprintf(tl + strlen(tl), sizeof tl - strlen(tl), "%s%d", k ? "," : "", rc_tex[k]);
+        rec_gfx("D3D draw device %d: %d triangles (%d blended) %d points %d lines, %d state changes, %u vertices, textures %s", curdev,
+                rc_tris, rc_blend, rc_points, rc_lines, rc_states, vcnt, rc_ntex ? tl : "none");
+    }
 }
 
 /* ---------------- IDirect3D ---------------- */
@@ -769,6 +786,8 @@ static void v_Clear(void)
     set_target();
     DWORD f = ((fl & 1) ? D3DCLEAR_TARGET : 0) | ((fl & 2) && zb_s ? D3DCLEAR_ZBUFFER : 0);
     if (f) IDirect3DDevice9_Clear(dev, n, n ? rr : NULL, f, col, 1.0f, 0);
+    rec_gfx("D3D clear device %d:%s%s colour %06x, %u rect(s)%s", curdev, (fl & 1) ? " picture" : "", (fl & 2) ? " depth" : "", col, n,
+            n ? "" : " (whole)");
     IDirect3DDevice9_EndScene(dev);
     if (fl & 1) dirty3d = 1;
     RET(D3D_OK, 4);
@@ -930,6 +949,7 @@ u32 d3d_surface_qi(u32 surf, u32 iid)
             rt_create();
         }
         rt_log("d3d: device %d on surface %08x\n", i, surf);
+        rec_gfx("D3D device %d on surface %08x (picture %dx%d at %dx)", i, surf, devs[i].w ? devs[i].w : rt_w, devs[i].h ? devs[i].h : rt_h, N);
         return devs[i].obj;
     }
     if (!memcmp(MEM + iid, IID_TEX, 16)) {

@@ -97,6 +97,11 @@ static void present_now(void)
     present_pending = 0;
     last_present = now_ms();
     if (!primary) return;
+    if (!d3d_use_frame) {
+        extern int dd_crop_w, dd_crop_h, dd_crop_x, dd_crop_y;
+        rec_gfx("screen: game's own picture of the primary (%dx%d %d-bit, part shown %d,%d %dx%d) after %08x", primary->w, primary->h, primary->bpp,
+                dd_crop_x, dd_crop_y, dd_crop_w ? dd_crop_w : primary->w, dd_crop_h ? dd_crop_h : primary->h, RD32(cpu.r[R_ESP]));
+    }
     static int pdbg = -1;
     if (pdbg < 0) pdbg = getenv(ENV("PRESENTDEBUG")) != NULL;
     if (pdbg && !d3d_use_frame) rt_log("ddraw present: guest ra %08x %08x %08x\n", RD32(cpu.r[R_ESP]), RD32(cpu.r[R_ESP] + 4), RD32(cpu.r[R_ESP] + 8));
@@ -190,6 +195,7 @@ static void dd_Release(void) { RET(0, 1); }
 static void dd_SetCooperativeLevel(void) { rt_log("ddraw: SetCooperativeLevel %x\n", ARG(2)); RET(DD_OK, 3); }
 static void set_mode(u32 w, u32 h, u32 bpp)
 {
+    rec_gfx("display mode %ux%u %u-bit", w, h, bpp);
     rt_log("ddraw: SetDisplayMode %ux%ux%u\n", w, h, bpp);
     mode_bpp = bpp == 16 ? 16 : 8;
 }
@@ -288,6 +294,7 @@ static void dd_CreateSurface(void)
         s->ck_on = 1; s->ck_lo = RD32(d + 0x40); s->ck_hi = RD32(d + 0x44);
         if (s->ck_hi < s->ck_lo) s->ck_hi = s->ck_lo;
     }
+    rec_gfx("surface created %08x %dx%d %d-bit caps %x%s%s", s->obj, s->w, s->h, s->bpp, caps, s->primary ? " PRIMARY" : "", s->ck_on ? " colour-keyed" : "");
     WR32(ARG(2), s->obj);
     RET(DD_OK, 4);
 }
@@ -366,6 +373,7 @@ u32 dd_surf_release(u32 obj)
     if (!s) return 0;
     if (s->refs <= 0) return 0;   /* already released (kept alive above) */
     if (--s->refs > 0) return (u32)s->refs;
+    rec_gfx("surface released %08x %dx%d", obj, s->w, s->h);
     if (s == primary) primary = NULL;
     d3d_surface_released(obj);
     if (s->back) { d3d_surface_released(s->back->obj); surf_free(s->back); }
@@ -434,6 +442,8 @@ static void s_BltFast(void)
         if (d == primary && dd_crop_w && w == dd_crop_w && h == dd_crop_h) { dd_crop_x = (s32)ARG(1); dd_crop_y = (s32)ARG(2); }
         static int pdbg2 = -1, n2;
         if (pdbg2 < 0) pdbg2 = getenv(ENV("PRESENTDEBUG")) != NULL;
+        if (d == primary) rec_gfx("BltFast to screen at %d,%d %dx%d from %08x (%dx%d)%s", (s32)ARG(1), (s32)ARG(2), w, h, ARG(3), s->w, s->h,
+                                  (ARG(5) & 1) && s->ck_on ? " colour-keyed" : "");
         if (pdbg2 && d == primary && n2++ < 40) rt_log("ddraw: BltFast to primary at %d,%d %dx%d from %dx%d surface (crop %dx%d)\n", (s32)ARG(1), (s32)ARG(2), w, h, s->w, s->h, dd_crop_w, dd_crop_h);
     }
     if (d == primary) present();
@@ -462,6 +472,8 @@ static void s_Blt(void)
     u32 flags = ARG(4);
     int dx, dy, dw, dh;
     read_rect(ARG(1), &dx, &dy, &dw, &dh, d);
+    if (d == primary || (flags & 0x400)) rec_gfx("Blt to %08x%s rect %d,%d %dx%d %s from %08x", ARG(0), d == primary ? " (screen)" : "", dx, dy, dw, dh,
+                                                (flags & 0x400) ? "colour fill" : "copy", RD32(cpu.r[R_ESP]));
     if (flags & 0x400) {   /* DDBLT_COLORFILL */
         static int dbg = -1;
         if (dbg < 0) dbg = getenv(ENV("FILLDEBUG")) != NULL;
@@ -507,6 +519,7 @@ static void s_Flip(void)
     Surf *s = S(ARG(0));
     if (s && s->back) {
         int hi = d3d_flip(s->back->obj);    /* Direct3D's back buffer: its N x picture is shown */
+        rec_gfx("Flip%s", hi ? " (Direct3D picture)" : "");
         u32 m = s->mem;
         s->mem = s->back->mem;
         s->back->mem = m;

@@ -76,6 +76,8 @@ static HWND hwnd;
 static int hidden, cursor_hidden, game_cursor_hidden, in_menu;
 static int look_on, look_gx, look_gy, look_px, look_py;   /* right-button look (see look_begin) */
 static int guest_cursor_count = 0;
+static u32 guest_cursor;   /* the game's cursor shape (SetCursor) */
+static void host_set_cursor(HCURSOR c, const char *why);
 static u8 keys[256];
 static u32 t0;
 
@@ -124,6 +126,7 @@ static void script_init(void)
         int kind = 1;
         if (c[0] == ',' && c[1] == 'r') { kind = 2; c += 2; }   /* "x,y,ms,r": right button */
         else if (c[0] == ',' && c[1] == 'h') { kind = 3; c += 2; }   /* "x,y,ms,h": left button through the host window (map_mouse) */
+        else if (c[0] == ',' && c[1] == 'm') { kind = 4; c += 2; }   /* "x,y,ms,m": only move the pointer there (host window) */
         evs[nev++] = (Ev){ ms, kind, x, y, 150, 0 };
         if (*c == ';') c++;
     }
@@ -137,6 +140,7 @@ static void script_init(void)
 
 static void key_event(u32 vk, int down)
 {
+    if (vk == VK_F11) { if (down) rec_mark(); return; }   /* recorder mark (test keys too) */
     WPARAM w = vk;
     LPARAM l = down ? 1 : (LPARAM)0xc0000001u;
     wasd_map(&w, &l, down);
@@ -213,6 +217,7 @@ static void script_poll(void)
             e->done = 1;
             if (e->kind == 0) key_event(e->a, 1);
             else if (e->kind == 3) host_mouse(WM_MOUSEMOVE, 0, e->a, e->b);
+            else if (e->kind == 4) { host_mouse(WM_MOUSEMOVE, 0, e->a, e->b); e->done = 2; }
             else {   /* a click: move there, press 300 ms later, release after the hold */
                 di_motion(e->a | (e->b << 16));
                 wm_mouse(WM_MOUSEMOVE, 0, e->a, e->b);
@@ -242,7 +247,7 @@ static void script_poll(void)
         void api_stats_dump(void);
         api_stats_dump();
         reg_save();
-        if (rt_logf) fflush(rt_logf);
+        rec_flush(); if (rt_logf) fflush(rt_logf);
         TerminateProcess(GetCurrentProcess(), 0);
     }
 }
@@ -320,6 +325,7 @@ static int frames;
 static void frame_done(void)
 {
     have_frame = 1;
+    rec_frame++;
     frames++;
     u32 t = now_ms() - t0;
     while (shot_next < nshots && t >= shots[shot_next]) { save_shot(shots[shot_next]); shot_next++; }
@@ -435,6 +441,7 @@ static int look_move(LPARAM lp, u32 *out)
 }
 static void look_end(void)
 {
+    rec_gfx("look end: game pointer %d,%d", look_gx, look_gy);
     look_on = 0;
     if (!hidden && hwnd) {
         ClipCursor(NULL);
@@ -484,6 +491,7 @@ static LRESULT CALLBACK host_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_ERASEBKGND: return 1;
     case WM_CLOSE: wm_close(); return 0;
     case WM_ACTIVATEAPP:   /* the game pauses when it loses focus (hidden test runs: never) */
+        rec_gfx("window %s", wp ? "activated" : "deactivated (another program in front)");
         if (!hidden) wm_activate_app(wp ? 1 : 0);
         return 0;
     case WM_SYSKEYDOWN:
@@ -491,17 +499,26 @@ static LRESULT CALLBACK host_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         break;
     case WM_SYSCHAR: if (wp == VK_RETURN) return 0; break;
     case WM_COMMAND: if (present_menu_command(LOWORD(wp))) { InvalidateRect(h, NULL, FALSE); return 0; } break;
-    case WM_KEYDOWN: win_input_count++; wasd_map(&wp, &lp, 1); keys[wp & 0xff] = 0x80; dik_event(lp, 1); wm_key(WM_KEYDOWN, (u32)wp, (u32)lp); return 0;
-    case WM_KEYUP: wasd_map(&wp, &lp, 0); keys[wp & 0xff] = 0; dik_event(lp, 0); wm_key(WM_KEYUP, (u32)wp, (u32)lp); return 0;
+    case WM_KEYDOWN:
+        if (wp == VK_F11) { if (!(lp & 0x40000000)) rec_mark(); return 0; }   /* recorder mark */
+        if (!(lp & 0x40000000)) { WPARAM w0 = wp; LPARAM l0 = lp; wasd_map(&w0, &l0, 1); rec_gfx("key down %02x%s", (u32)wp, w0 != wp ? " (as arrow)" : ""); if (w0 != wp) wasd_map(&w0, &l0, 0); }
+        win_input_count++; wasd_map(&wp, &lp, 1); keys[wp & 0xff] = 0x80; dik_event(lp, 1); wm_key(WM_KEYDOWN, (u32)wp, (u32)lp); return 0;
+    case WM_KEYUP: if (wp == VK_F11) return 0; rec_gfx("key up %02x", (u32)wp); wasd_map(&wp, &lp, 0); keys[wp & 0xff] = 0; dik_event(lp, 0); wm_key(WM_KEYUP, (u32)wp, (u32)lp); return 0;
     case WM_MOUSEWHEEL: di_mouse_wheel((short)HIWORD(wp)); return 0;
     case WM_CHAR: if (wasd_held) return 0; wm_key(WM_CHAR, (u32)wp, (u32)lp); return 0;
     case WM_MOUSEMOVE:
         if (look_on) { if (!look_move(lp, &glp)) return 0; }
         else map_mouse(lp, &glp);
+        {   /* the pointer path, at most every 50 ms */
+            static u32 lt;
+            if (now_ms() - lt >= 50) { lt = now_ms(); rec_gfx("mouse at window %d,%d -> game %d,%d%s", (short)LOWORD(lp), (short)HIWORD(lp), glp & 0xffff, glp >> 16, look_on ? " [look]" : ""); }
+        }
         di_motion(glp); wm_mouse(WM_MOUSEMOVE, (u32)wp, glp & 0xffff, glp >> 16); return 0;
     case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_MBUTTONDOWN: case WM_MBUTTONUP:
         if (look_on) glp = (u32)look_gx | ((u32)look_gy << 16);
         else map_mouse(lp, &glp);
+        rec_gfx("mouse %s at window %d,%d -> game %d,%d%s", m == WM_LBUTTONDOWN ? "left down" : m == WM_LBUTTONUP ? "left up" : m == WM_RBUTTONDOWN ? "right down" :
+                m == WM_RBUTTONUP ? "right up" : "middle", (short)LOWORD(lp), (short)HIWORD(lp), glp & 0xffff, glp >> 16, look_on ? " [look]" : "");
         if (m == WM_RBUTTONDOWN && !look_on) look_begin(lp, glp);
         if (m == WM_RBUTTONUP && look_on) look_end();
         di_motion(glp);
@@ -511,9 +528,9 @@ static LRESULT CALLBACK host_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         wm_mouse(m, (u32)wp, glp & 0xffff, glp >> 16);
         return 0;
     case WM_SETCURSOR:
-        if (LOWORD(lp) == HTCLIENT) { SetCursor(cursor_hidden ? NULL : host_cursor ? host_cursor : LoadCursorA(NULL, IDC_ARROW)); return TRUE; }
+        if (LOWORD(lp) == HTCLIENT) { host_set_cursor(cursor_hidden ? NULL : host_cursor ? host_cursor : LoadCursorA(NULL, IDC_ARROW), "WM_SETCURSOR"); return TRUE; }
         break;
-    case WM_SIZE: InvalidateRect(h, NULL, FALSE); return 0;
+    case WM_SIZE: rec_gfx("window client size %dx%d", LOWORD(lp), HIWORD(lp)); InvalidateRect(h, NULL, FALSE); return 0;
     case WM_ENTERMENULOOP: in_menu = 1; win_cursor(1); break;
     case WM_EXITMENULOOP: in_menu = 0; win_cursor(!game_cursor_hidden); break;
     }
@@ -560,6 +577,7 @@ int win_pump(int wait)
 {
     MSG m;
     ddraw_flush();
+    rec_tick();
     if (wait && qh == qt && !quit_posted) MsgWaitForMultipleObjects(0, NULL, FALSE, 5, QS_ALLINPUT);
     while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) {
         TranslateMessage(&m);
@@ -576,17 +594,31 @@ void win_cursor(int show)
     if (!in_menu) game_cursor_hidden = !show;
     int h = in_menu ? 0 : !show;
     if (h == cursor_hidden) return;
+    rec_gfx("cursor: %s (game count %d, game shape %08x%s)", h ? "hidden" : "SHOWN", guest_cursor_count, guest_cursor, in_menu ? ", menu bar open" : "");
     cursor_hidden = h;
     /* set it straight away (never SetCursorPos to refresh it: that makes
        mouse-move messages, and games that set the cursor on every move loop) */
     if (hwnd) {
         POINT p;
         GetCursorPos(&p);
-        if (WindowFromPoint(p) == hwnd) SetCursor(h ? NULL : host_cursor ? host_cursor : LoadCursorA(NULL, IDC_ARROW));
+        if (WindowFromPoint(p) == hwnd) host_set_cursor(h ? NULL : host_cursor ? host_cursor : LoadCursorA(NULL, IDC_ARROW), "visibility changed");
     }
 }
 
 u32 win_key_state(int vk) { return keys[vk & 0xff]; }
+
+/* the cursor the window really shows (the recorder logs every change) */
+static void host_set_cursor(HCURSOR c, const char *why)
+{
+    static HCURSOR last = (HCURSOR)-1;
+    static HCURSOR arrow;
+    if (!arrow) arrow = LoadCursorA(NULL, IDC_ARROW);
+    if (c != last) {
+        rec_gfx("cursor: window shows %s (%p) - %s", !c ? "NOTHING" : c == arrow ? "Windows arrow" : "game cursor", (void *)c, why);
+        last = c;
+    }
+    SetCursor(c);
+}
 
 /* ---------------- USER32 natives (queue, cursor, keys) ---------------- */
 void wm_mouse_fetched(u32 h, u32 msg);
@@ -667,6 +699,7 @@ HCURSOR res_cursor(u32 id);
 static u32 guest_cursor;
 void win_set_guest_cursor(u32 c)
 {
+    if (c != guest_cursor) rec_gfx("cursor: game SetCursor %08x (was %08x)", c, guest_cursor);
     guest_cursor = c;
     host_cursor = (c >= 0x00050000u && c < 0x00060000u) ? res_cursor(c & 0xffff) : c ? LoadCursorA(NULL, IDC_ARROW) : NULL;
     win_cursor(c != 0 && guest_cursor_count >= 0);
@@ -675,7 +708,9 @@ void api_SetCursor(void) { u32 o = guest_cursor; win_set_guest_cursor(ARG(0)); R
 /* like Windows: a shown cursor whose shape the game set to none (SetCursor
    NULL; its window class has no cursor) stays invisible - Sentient hides the
    Windows cursor and draws its own, then calls ShowCursor(TRUE) every frame */
-void api_ShowCursor(void) { guest_cursor_count += ARG(0) ? 1 : -1; win_cursor(guest_cursor_count >= 0 && guest_cursor != 0); RET(guest_cursor_count, 1); }
+void api_ShowCursor(void) { static int last_n = 0x7fffffff; guest_cursor_count += ARG(0) ? 1 : -1;
+    if ((guest_cursor_count >= 0) != (last_n >= 0)) rec_gfx("cursor: game ShowCursor(%d) -> count %d", ARG(0), guest_cursor_count);
+    last_n = guest_cursor_count; win_cursor(guest_cursor_count >= 0 && guest_cursor != 0); RET(guest_cursor_count, 1); }
 /* cursor handles: 0x5xxxx = resource id of sentient.exe, 0x6xxxx = system cursor */
 void api_LoadCursorA(void) { u32 id = ARG(1); RET(ARG(0) ? 0x00050000u | (id & 0xffff) : 0x00060000u | (id & 0xffff), 2); }
 void api_LoadIconA(void) { RET(0x00070000u | (ARG(1) & 0xffff), 2); }
@@ -694,6 +729,7 @@ void api_GetCursorPos(void) { int x, y; wm_get_cursor(&x, &y); WR32(ARG(0), x); 
 void api_SetCursorPos(void)
 {
     int gx = (s32)ARG(0), gy = (s32)ARG(1);
+    rec_gfx("cursor: game SetCursorPos %d,%d%s (from %08x)", gx, gy, look_on ? " [look]" : "", RD32(cpu.r[R_ESP]));
     if (look_on) {   /* the game centres its pointer for the look: that is where the 1:1 movement starts */
         look_gx = gx; look_gy = gy;
         wm_mouse(WM_MOUSEMOVE, 0, gx, gy);

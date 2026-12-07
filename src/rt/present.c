@@ -431,6 +431,12 @@ int present_rgb(const u32 *pix, int sw, int sh)
     int tw = 0, th = 0;
     IDirect3DTexture9 *d3d_tex = d3d_use_frame ? d3d_frame_tex(&tw, &th) : NULL;
     if (d3d_tex) { sw = tw; sh = th; }
+    {   /* recorder: what each shown frame is */
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        rec_gfx("frame shown: %s %dx%d in window %dx%d%s", d3d_tex ? "Direct3D N x picture" : "game's own picture", sw, sh,
+                (int)rc.right, (int)rc.bottom, opt_fullscreen ? " fullscreen" : "");
+    }
     if (getenv(ENV("PRESENTDEBUG"))) rt_log("present %u: %s %dx%d from %p %p\n", now_ms(), d3d_tex ? "d3d" : d3d_use_frame ? "d3d(none)" : "frame", sw, sh,
                                             __builtin_return_address(0), __builtin_extract_return_addr(__builtin_return_address(0)));
     /* the shape of the picture: 640x480 (or N x of it) is 4:3; anything else as it is */
@@ -754,6 +760,7 @@ static HMENU build_menu(void)
 
 void present_set_fullscreen(int on)
 {
+    rec_gfx("window: fullscreen %s", on ? "ON" : "off");
     opt_fullscreen = on;
     DWORD st = GetWindowLongA(hwnd, GWL_STYLE);
     if (on) {
