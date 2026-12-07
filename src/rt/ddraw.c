@@ -38,7 +38,7 @@ typedef struct Surf {
 
 typedef struct Pal { u32 obj; u32 rgb[256]; int refs; } Pal;
 
-#define MAXS 1024
+#define MAXS 8192
 static Surf *surfs[MAXS];
 static Pal *pals[64];
 static u32 vt_dd, vt_dd2, vt_surf, vt_pal, vt_clip;
@@ -152,6 +152,8 @@ static Surf *surf_new(int w, int h, int bpp, u32 caps)
     int i = 1;
     while (i < MAXS && surfs[i]) i++;
     if (i == MAXS) rt_fatal("out of DirectDraw surfaces");
+    static int top;
+    if (i > top) { top = i; if (!(top % 64)) { int live = 0; for (int k = 1; k < MAXS; k++) live += surfs[k] != NULL; rt_log("ddraw: surface slot %d in use (%d live)\n", top, live); } }
     Surf *s = calloc(1, sizeof *s);
     s->w = w;
     s->h = h;
@@ -351,18 +353,22 @@ static void surf_free(Surf *s)
         free(old);
     }
 }
-static void s_Release(void)
+/* the surface's one reference count; Direct3D's texture and device
+   interfaces of a surface share it (d3d.c forwards their AddRef / Release) */
+u32 dd_surf_release(u32 obj)
 {
-    Surf *s = S(ARG(0));
-    if (!s) RET(0, 1);
-    if (s->refs <= 0) RET(0, 1);   /* already released (kept alive above) */
-    if (--s->refs > 0) RET(s->refs, 1);
+    Surf *s = S(obj);
+    if (!s) return 0;
+    if (s->refs <= 0) return 0;   /* already released (kept alive above) */
+    if (--s->refs > 0) return (u32)s->refs;
     if (s == primary) primary = NULL;
-    d3d_surface_released(ARG(0));
+    d3d_surface_released(obj);
     if (s->back) { d3d_surface_released(s->back->obj); surf_free(s->back); }
     surf_free(s);
-    RET(0, 1);
+    return 0;
 }
+u32 dd_surf_addref(u32 obj) { Surf *s = S(obj); if (s) s->refs++; return s ? (u32)s->refs : 0; }
+static void s_Release(void) { RET(dd_surf_release(ARG(0)), 1); }
 
 static inline u32 px(Surf *s, const u8 *p) { return s->bpp == 16 ? *(const u16 *)p : *p; }
 static int key_match(Surf *s, u32 c) { return c >= s->ck_lo && c <= s->ck_hi; }

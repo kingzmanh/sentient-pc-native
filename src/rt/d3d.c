@@ -39,6 +39,8 @@
 int dd_surf_info(u32 obj, u32 *mem, int *w, int *h, int *pitch, int *bpp);
 int dd_surf_index(u32 obj);
 int dd_surf_colorkey(u32 obj, u32 *lo, u32 *hi);
+u32 dd_surf_addref(u32 obj);
+u32 dd_surf_release(u32 obj);
 /* present.c */
 IDirect3DDevice9 *present_device(void);
 extern int opt_render;
@@ -361,6 +363,17 @@ IDirect3DTexture9 *d3d_frame_tex(int *w, int *h)
 /* ddraw.c: a surface went away - the render target with it */
 void d3d_surface_released(u32 obj)
 {
+    int si = dd_surf_index(obj);
+    if (si > 0 && si < 8192 && surf_tex[si]) {
+        Tex *t = &texs[surf_tex[si]];
+        if (t->surf == obj) {
+            if (t->t) { IDirect3DTexture9_Release(t->t); t->t = NULL; }
+            t->surf = 0;
+            if (t->obj) WR32(t->obj + 4, 0);   /* the old interface now points nowhere */
+            t->obj = 0;
+        }
+        surf_tex[si] = 0;
+    }
     int i = obj ? dev_of_surf(obj) : 0;
     if (!i) return;
     select_dev(i);
@@ -756,6 +769,11 @@ static void v_Clear(void)
 }
 
 /* ---------------- IDirect3DTexture ---------------- */
+/* a texture or device interface is the surface's: one reference count */
+static void t_AddRef(void) { int i = idx_of(ARG(0)); RET(i > 0 && i < ntex && texs[i].surf ? dd_surf_addref(texs[i].surf) : 1, 1); }
+static void t_Release(void) { int i = idx_of(ARG(0)); RET(i > 0 && i < ntex && texs[i].surf ? dd_surf_release(texs[i].surf) : 0, 1); }
+static void dv_AddRef(void) { int i = idx_of(ARG(0)); RET(i > 0 && i < ndev && devs[i].surf ? dd_surf_addref(devs[i].surf) : 1, 1); }
+static void dv_Release(void) { int i = idx_of(ARG(0)); RET(i > 0 && i < ndev && devs[i].surf ? dd_surf_release(devs[i].surf) : 0, 1); }
 /* GetHandle(this, device, &handle) */
 static void t_GetHandle(void) { WR32(ARG(2), (u32)idx_of(ARG(0))); RET(D3D_OK, 3); }
 /* Load(this, src texture): copy the source surface's pixels into ours */
@@ -860,7 +878,7 @@ static void init_vtables(void)
     static const NativeFn d3[] = { x_QI, x_AddRef, x_Release, x_ok2, d3d_EnumDevices, d3d_CreateLight, d3d_CreateMaterial,
                                    d3d_CreateViewport, x_unsup3 };
     vt_d3d = make_vt(d3, "IDirect3D", 9);
-    static const NativeFn dv[] = { x_QI, x_AddRef, x_Release, x_ok4, dv_GetCaps, x_ok3, dv_CreateExecuteBuffer, dv_GetStats,
+    static const NativeFn dv[] = { x_QI, dv_AddRef, dv_Release, x_ok4, dv_GetCaps, x_ok3, dv_CreateExecuteBuffer, dv_GetStats,
                                    dv_Execute, dv_AddViewport, x_ok2, x_unsup4, x_unsup5, x_unsup3, dv_EnumTextureFormats, x_unsup2,
                                    x_ok3, x_ok3, x_ok2, x_ok1, x_ok1, dv_GetDirect3D };
     vt_dev = make_vt(dv, "IDirect3DDevice", 22);
@@ -869,7 +887,7 @@ static void init_vtables(void)
     vt_vp = make_vt(vp, "IDirect3DViewport", 16);
     static const NativeFn mt[] = { x_QI, x_AddRef, x_Release, x_ok2, m_SetMaterial, m_GetMaterial, m_GetHandle, x_ok1, x_ok1 };
     vt_mat = make_vt(mt, "IDirect3DMaterial", 9);
-    static const NativeFn tx[] = { x_QI, x_AddRef, x_Release, x_ok3, t_GetHandle, t_PaletteChanged, t_Load, x_ok1 };
+    static const NativeFn tx[] = { x_QI, t_AddRef, t_Release, x_ok3, t_GetHandle, t_PaletteChanged, t_Load, x_ok1 };
     vt_tex = make_vt(tx, "IDirect3DTexture", 8);
     static const NativeFn eb[] = { x_QI, x_AddRef, x_Release, x_ok3, e_Lock, e_Unlock, e_SetExecuteData, e_GetExecuteData, x_ok4, x_ok2 };
     vt_eb = make_vt(eb, "IDirect3DExecuteBuffer", 10);
@@ -911,14 +929,15 @@ u32 d3d_surface_qi(u32 surf, u32 iid)
     if (!memcmp(MEM + iid, IID_TEX, 16)) {
         int si = dd_surf_index(surf);
         if (si > 0 && si < 8192 && surf_tex[si] && texs[surf_tex[si]].surf == surf) return texs[surf_tex[si]].obj;
-        if (ntex >= NTEX) { rt_log("d3d: out of textures\n"); return 0; }
-        Tex *t = &texs[ntex];
+        int k = 1;
+        while (k < ntex && texs[k].obj) k++;
+        if (k == ntex) { if (ntex >= NTEX) { rt_log("d3d: out of textures\n"); return 0; } ntex++; }
+        Tex *t = &texs[k];
         memset(t, 0, sizeof *t);
-        t->obj = new_obj(vt_tex, ntex);
+        t->obj = new_obj(vt_tex, k);
         t->surf = surf;
         t->dirty = 1;
-        if (si > 0 && si < 8192) surf_tex[si] = (u16)ntex;
-        ntex++;
+        if (si > 0 && si < 8192) surf_tex[si] = (u16)k;
         return t->obj;
     }
     return 0;

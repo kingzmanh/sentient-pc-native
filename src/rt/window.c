@@ -452,11 +452,15 @@ int win_pump(int wait)
 void win_cursor(int show)
 {
     if (!in_menu) game_cursor_hidden = !show;
-    cursor_hidden = in_menu ? 0 : !show;
+    int h = in_menu ? 0 : !show;
+    if (h == cursor_hidden) return;
+    cursor_hidden = h;
+    /* set it straight away (never SetCursorPos to refresh it: that makes
+       mouse-move messages, and games that set the cursor on every move loop) */
     if (hwnd) {
         POINT p;
         GetCursorPos(&p);
-        SetCursorPos(p.x, p.y);   /* re-evaluates WM_SETCURSOR */
+        if (WindowFromPoint(p) == hwnd) SetCursor(h ? NULL : host_cursor ? host_cursor : LoadCursorA(NULL, IDC_ARROW));
     }
 }
 
@@ -546,7 +550,10 @@ void win_set_guest_cursor(u32 c)
     win_cursor(c != 0 && guest_cursor_count >= 0);
 }
 void api_SetCursor(void) { u32 o = guest_cursor; win_set_guest_cursor(ARG(0)); RET(o, 1); }
-void api_ShowCursor(void) { guest_cursor_count += ARG(0) ? 1 : -1; win_cursor(guest_cursor_count >= 0); RET(guest_cursor_count, 1); }
+/* like Windows: a shown cursor whose shape the game set to none (SetCursor
+   NULL; its window class has no cursor) stays invisible - Sentient hides the
+   Windows cursor and draws its own, then calls ShowCursor(TRUE) every frame */
+void api_ShowCursor(void) { guest_cursor_count += ARG(0) ? 1 : -1; win_cursor(guest_cursor_count >= 0 && guest_cursor != 0); RET(guest_cursor_count, 1); }
 /* cursor handles: 0x5xxxx = resource id of sentient.exe, 0x6xxxx = system cursor */
 void api_LoadCursorA(void) { u32 id = ARG(1); RET(ARG(0) ? 0x00050000u | (id & 0xffff) : 0x00060000u | (id & 0xffff), 2); }
 void api_LoadIconA(void) { RET(0x00070000u | (ARG(1) & 0xffff), 2); }
