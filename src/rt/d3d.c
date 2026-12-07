@@ -418,6 +418,24 @@ static IDirect3DTexture9 *tex_get(int h)
                 if (bpp == 16) {
                     const u16 *s = (const u16 *)(MEM + mem + y * pitch);
                     for (int x = 0; x < w; x++) d[x] = (t->has_ck && s[x] >= lo && s[x] <= hi) ? 0 : c565(s[x]);
+                    if (t->has_ck)   /* see-through texels take their neighbours' colour (still see-through):
+                                        smoothed texels at a sprite's or polygon's edge then do not blend with black */
+                        for (int x = 0; x < w; x++) {
+                            if (!(s[x] >= lo && s[x] <= hi)) continue;
+                            u32 r = 0, g = 0, b = 0, n = 0;
+                            for (int dy = -1; dy <= 1; dy++) {
+                                int yy = y + dy;
+                                if (yy < 0 || yy >= hh) continue;
+                                const u16 *sr = (const u16 *)(MEM + mem + yy * pitch);
+                                for (int dx = -1; dx <= 1; dx++) {
+                                    int xx = x + dx;
+                                    if (xx < 0 || xx >= w || (sr[xx] >= lo && sr[xx] <= hi)) continue;
+                                    u32 c = c565(sr[xx]);
+                                    r += c >> 16 & 0xff; g += c >> 8 & 0xff; b += c & 0xff; n++;
+                                }
+                            }
+                            if (n) d[x] = (r / n) << 16 | (g / n) << 8 | (b / n);
+                        }
                 } else {
                     const u8 *s = MEM + mem + y * pitch;
                     for (int x = 0; x < w; x++) d[x] = 0xff000000u | (s[x] * 0x010101u);
@@ -509,6 +527,9 @@ static void apply_states(void)
 
 static int states_dirty = 1;
 static int rc_tris, rc_points, rc_lines, rc_states, rc_tex[8], rc_ntex, rc_blend;   /* recorder: this Execute */
+static float rc_zmin, rc_zmax, rc_wmin, rc_wmax;   /* recorder: depth and rhw of this Execute's triangles */
+static int rc_zout, rc_persp;
+static u32 rc_dmax, rc_samin = 255, rc_samax, rc_fog, rc_spec, rc_mb;   /* recorder: brightest diffuse channel, specular alpha range, fog/specular on, map blends seen */                     /* vertices with z outside 0..1; TEXTUREPERSPECTIVE values seen (bit 0 = off, 1 = on) */
 static u32 exec_ra, exec_sp;   /* recorder: who called Execute */
 static void flush_tris(void)
 {
@@ -520,13 +541,46 @@ static void flush_tris(void)
         return;
     }
     rc_tris += nidx / 3;
+    rc_persp |= rs[4] ? 2 : 1;
+    if (rs[28]) rc_fog = 1;
+    if (rs[29]) rc_spec = 1;
+    if (rs[21] < 32) rc_mb |= 1u << rs[21];
     if (rs[27]) rc_blend += nidx / 3;
     if (rs[1] && rc_ntex < 8) { int k = 0; while (k < rc_ntex && rc_tex[k] != (int)rs[1]) k++; if (k == rc_ntex) rc_tex[rc_ntex++] = (int)rs[1]; }
     if (states_dirty) { apply_states(); states_dirty = 0; }
     int minv = 65535, maxv = 0;
     for (int i = 0; i < nidx; i++) { if (idx[i] < minv) minv = idx[i]; if (idx[i] > maxv) maxv = idx[i]; }
+    float umin = 1e30f, umax = -1e30f, vmin = 1e30f, vmax = -1e30f;
     for (int i = minv; i <= maxv; i++) {
+        if (verts[i].u < umin) umin = verts[i].u;
+        if (verts[i].u > umax) umax = verts[i].u;
+        if (verts[i].v < vmin) vmin = verts[i].v;
+        if (verts[i].v > vmax) vmax = verts[i].v;
+        if (verts[i].z < rc_zmin) rc_zmin = verts[i].z;
+        if (verts[i].z > rc_zmax) rc_zmax = verts[i].z;
+        if (verts[i].rhw < rc_wmin) rc_wmin = verts[i].rhw;
+        if (verts[i].rhw > rc_wmax) rc_wmax = verts[i].rhw;
+        if (verts[i].z < 0.f || verts[i].z > 1.f) rc_zout++;
+        {
+            u32 c = verts[i].c, m = c >> 16 & 0xff;
+            if ((c >> 8 & 0xff) > m) m = c >> 8 & 0xff;
+            if ((c & 0xff) > m) m = c & 0xff;
+            if (m > rc_dmax) rc_dmax = m;
+            u32 sa = verts[i].s >> 24;
+            if (sa < rc_samin) rc_samin = sa;
+            if (sa > rc_samax) rc_samax = sa;
+        }
         dv[i] = verts[i];
+        /* The game turns TEXTUREPERSPECTIVE off and leaves rhw at 0: the
+           original drivers then mapped textures affinely and never used rhw.
+           Direct3D 9 always divides by rhw - with 0 the textures smeared into
+           streaks and polygons near the camera vanished.  rhw 1 everywhere
+           = the same affine mapping (depth comes from z) */
+        if (!rs[4] || !(dv[i].rhw > 0.f)) dv[i].rhw = 1.f;
+        /* 1997 drivers did not clip pre-transformed vertices on depth;
+           Direct3D 9 drops pixels outside 0..1 (polygons right at the camera,
+           e.g. a low ceiling, would vanish) - keep them inside */
+        if (dv[i].z < 0.f) dv[i].z = 0.f; else if (dv[i].z > 1.f) dv[i].z = 1.f;
         /* a triangle edge at game x covers the game pixels whose centres
            are inside, as at 320x240: x maps to x * N (- 0.5 for Direct3D 9's
            pixel centres).  (x + 0.5) * N shifted the whole picture half a game
@@ -572,6 +626,43 @@ static void flush_tris(void)
                    verts[idx[0]].c, verts[idx[0]].s, rs[28], rs[29], rs[15]);
         }
     }
+    {   /* Smooth textures: a polygon whose texture coordinates stay inside the
+           texture is clamped at its edges - wrapping blended in the texture's
+           opposite edge, a thin dark line where two polygons meet (sky, hedges) */
+        extern int opt_texsmooth;
+        u32 ad = rs[3] == 3 ? D3DTADDRESS_CLAMP : rs[3] == 2 ? D3DTADDRESS_MIRROR : D3DTADDRESS_WRAP;
+        int lin = opt_texsmooth || rs[17] >= 2 || rs[18] >= 2;
+        const float e = 1.f / 512;
+        IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_ADDRESSU, lin && rs[1] && umin >= -e && umax <= 1.f + e ? D3DTADDRESS_CLAMP : ad);
+        IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_ADDRESSV, lin && rs[1] && vmin >= -e && vmax <= 1.f + e ? D3DTADDRESS_CLAMP : ad);
+    }
+    {   /* Smooth textures: each triangle's texture coordinates are pulled half a
+           texel towards its middle, so the smoothing never reaches texels outside
+           its own part of the texture (the opposite edge, a neighbouring picture
+           on the same page, a dark border) - those made thin dark lines where two
+           polygons meet (sky, hedges).  Blocky texels (the default) are untouched. */
+        extern int opt_texsmooth;
+        int ti = (int)rs[1];
+        if (opt_texsmooth && ti > 0 && ti < ntex && texs[ti].w > 0 && texs[ti].h > 0) {
+            static TLV q[3 * 65536];
+            float hu = 0.5f / texs[ti].w, hv = 0.5f / texs[ti].h;
+            for (int k = 0; k + 2 < nidx; k += 3) {
+                TLV *a3[3] = { &dv[idx[k]], &dv[idx[k + 1]], &dv[idx[k + 2]] };
+                float uc = (a3[0]->u + a3[1]->u + a3[2]->u) / 3, vc = (a3[0]->v + a3[1]->v + a3[2]->v) / 3;
+                for (int j = 0; j < 3; j++) {
+                    TLV v = *a3[j];
+                    float du = uc - v.u, dvv = vc - v.v;
+                    v.u += du > hu ? hu : du < -hu ? -hu : du;
+                    v.v += dvv > hv ? hv : dvv < -hv ? -hv : dvv;
+                    q[k + j] = v;
+                }
+            }
+            IDirect3DDevice9_DrawPrimitiveUP(dev, D3DPT_TRIANGLELIST, nidx / 3, q, sizeof(TLV));
+            dirty3d = 1; drew = 1;
+            nidx = 0;
+            return;
+        }
+    }
     IDirect3DDevice9_DrawIndexedPrimitiveUP(dev, D3DPT_TRIANGLELIST, minv, maxv - minv + 1, nidx / 3, idx, D3DFMT_INDEX16, dv, sizeof(TLV));
     dirty3d = 1; drew = 1;
     nidx = 0;
@@ -599,6 +690,8 @@ static void execute(EB *e)
     states_dirty = 1;
     nidx = 0;
     rc_tris = rc_points = rc_lines = rc_states = rc_ntex = rc_blend = 0;
+    rc_zmin = rc_wmin = 1e30f; rc_zmax = rc_wmax = -1e30f; rc_zout = rc_persp = 0;
+    rc_dmax = 0; rc_samin = 255; rc_samax = 0; rc_fog = rc_spec = rc_mb = 0;
     u32 p = base + ioff, end = base + ioff + ilen;
     while (p < end) {
         u32 op = RD8(p), sz = RD8(p + 1), cnt = RD16(p + 2);
@@ -633,6 +726,7 @@ static void execute(EB *e)
                 int k = 0;
                 for (u32 j = 0; j < n && f + j < MAXV; j++) {
                     TLV v = verts[f + j];
+                    if (!(v.rhw > 0.f)) v.rhw = 1.f;   /* see flush_tris */
                     float x0 = floorf(v.x) * N, y0 = floorf(v.y) * N, x1 = x0 + N, y1 = y0 + N;
                     TLV c[4] = { v, v, v, v };
                     c[0].x = x0; c[0].y = y0; c[1].x = x1; c[1].y = y0; c[2].x = x0; c[2].y = y1; c[3].x = x1; c[3].y = y1;
@@ -651,6 +745,7 @@ static void execute(EB *e)
                 rc_lines++;
                 if (a >= MAXV || b >= MAXV) continue;
                 TLV l[2] = { verts[a], verts[b] };
+                for (int k = 0; k < 2; k++) if (!(l[k].rhw > 0.f)) l[k].rhw = 1.f;   /* see flush_tris */
                 {   /* recorder: where each line is (only when the set changes) */
                     static float last[64][4];
                     static u32 lastc[64];
@@ -722,8 +817,10 @@ static void execute(EB *e)
     {
         char tl[64] = "";
         for (int k = 0; k < rc_ntex; k++) snprintf(tl + strlen(tl), sizeof tl - strlen(tl), "%s%d", k ? "," : "", rc_tex[k]);
-        rec_gfx("D3D draw device %d: %d triangles (%d blended) %d points %d lines, %d state changes, %u vertices, textures %s", curdev,
-                rc_tris, rc_blend, rc_points, rc_lines, rc_states, vcnt, rc_ntex ? tl : "none");
+        rec_gfx("D3D draw device %d: %d triangles (%d blended) %d points %d lines, %d state changes, %u vertices, textures %s | z %.4f..%.4f (%d outside 0..1) rhw %g..%g perspective %s | diffuse max %02x, specular alpha %02x..%02x, fog %u (colour %06x), specular %u, mapblends %x", curdev,
+                rc_tris, rc_blend, rc_points, rc_lines, rc_states, vcnt, rc_ntex ? tl : "none", rc_tris ? rc_zmin : 0.f, rc_tris ? rc_zmax : 0.f, rc_zout,
+                rc_tris ? rc_wmin : 0.f, rc_tris ? rc_wmax : 0.f, rc_persp == 3 ? "off+on" : rc_persp == 2 ? "on" : rc_persp == 1 ? "off" : "-",
+                rc_dmax, rc_samin, rc_samax, rc_fog, rs[34] & 0xffffff, rc_spec, rc_mb);
     }
 }
 

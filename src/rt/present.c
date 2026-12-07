@@ -588,8 +588,8 @@ void settings_load(void)
 {
     snprintf(ini_path, sizeof ini_path, "%s\\" GAME_SHORT ".ini", rt_exe_dir);
     opt_fullscreen = ini_int("video", "Fullscreen", 1, 0, 1);
-    opt_filter = ini_int("video", "Filter", 5, 0, 5);
-    opt_sharpen = ini_int("video", "Sharpen", 1, 0, 3);
+    opt_filter = ini_int("video", "Filter", 1, 0, 5);   /* plain bilinear: no enhancement by default (user) */
+    opt_sharpen = ini_int("video", "Sharpen", 3, 0, 3);
     opt_fxaa = ini_int("video", "FXAA", 0, 0, 1);
     opt_aspect = ini_int("video", "Aspect", 0, 0, 2);
     opt_showfps = ini_int("video", "ShowFPS", 0, 0, 1);
@@ -612,7 +612,7 @@ void settings_load(void)
         opt_moviecolor = strchr(m, 'c') != NULL; opt_moviedeblock = strchr(m, 'b') != NULL; opt_moviedeband = strchr(m, 'd') != NULL;
     }
     opt_render = ini_int("video", "RenderScale", 4, 1, 4);
-    opt_texsmooth = ini_int("video", "SmoothTextures", 1, 0, 1);
+    opt_texsmooth = ini_int("video", "SmoothTextures", 0, 0, 1);   /* off = the game's own blocky texels */
     opt_renderer = ini_int("video", "Renderer", 1, 0, 1);
     if (getenv(ENV("TEXSMOOTH"))) opt_texsmooth = atoi(getenv(ENV("TEXSMOOTH")));
     if (getenv(ENV("RENDER"))) opt_render = atoi(getenv(ENV("RENDER")));
@@ -683,11 +683,11 @@ static HMENU build_menu(void)
 {
     HMENU bar = CreateMenu(), video = CreatePopupMenu(), asp = CreatePopupMenu(), filt = CreatePopupMenu(),
           sharp = CreatePopupMenu(), view = CreatePopupMenu(), winm = CreatePopupMenu(), help = CreatePopupMenu();
-    AppendMenuW(filt, MF_STRING, ID_FILTER + 5, L"Edge-adaptive  (FSR-style: sharp edges, no stair steps - default)");
+    AppendMenuW(filt, MF_STRING, ID_FILTER + 5, L"Edge-adaptive  (FSR-style: sharp edges, no stair steps)");
     AppendMenuW(filt, MF_SEPARATOR, 0, NULL);
     AppendMenuW(filt, MF_STRING, ID_FILTER + 2, L"Bicubic  (smooth and sharp)");
     AppendMenuW(filt, MF_STRING, ID_FILTER + 0, L"Nearest  (sharp pixels)");
-    AppendMenuW(filt, MF_STRING, ID_FILTER + 1, L"Bilinear  (smooth)");
+    AppendMenuW(filt, MF_STRING, ID_FILTER + 1, L"Bilinear  (plain - default)");
     AppendMenuW(filt, MF_STRING, ID_FILTER + 3, L"Sharp bilinear  (crisp pixels, even sizes)");
     AppendMenuW(filt, MF_STRING, ID_FILTER + 4, L"xBR  (smooth edges, made for pixel art)");
     AppendMenuW(sharp, MF_STRING, ID_SHARP + 0, L"Off");
