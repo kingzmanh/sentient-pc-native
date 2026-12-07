@@ -220,6 +220,7 @@ void N_script_levels(void)
 
 /* recorder: 47e940 = the D3D driver takes a primitive (+0x18 type: 1 = line);
    for lines, the primitive's class and who made it (code addresses on the stack) */
+static int res_not_ready;   /* times 4a1170 said "not in memory yet" */
 void N_prim_add(void)
 {
     u32 p = RD32(cpu.r[R_ESP] + 4);
@@ -239,5 +240,29 @@ void N_prim_add(void)
             rec_gfx("D3D line primitive class %08x object %08x, stack:%s", vt, p, st);
         }
     }
+    /* A sprite whose picture is not in memory yet: 4a1170 queues the load and
+       says "not ready", and 47e940 then adds the sprite with no texture - a
+       plain white square (the pointer, the frame after its shape changes,
+       because the loader thread finishes a frame later here).  That one add is
+       undone: the batch object (this, 0x4c bytes) and the two command words it
+       patches are put back as they were. */
+    u32 th = cpu.r[R_ECX], buf = RD32(th + 0x48), o10 = RD32(th + 0x10), o18 = RD32(th + 0x18), o1c = RD32(th + 0x1c);
+    u32 snap[19], w18 = o18 >= 4 ? RD32(buf + o18 - 4) : 0, w1c = RD32(buf + o1c);
+    for (int k = 0; k < 19; k++) snap[k] = RD32(th + 4 * k);
+    int before = res_not_ready;
     rt_wrap_orig("N_prim_add", NULL)();
+    if (res_not_ready != before && (RD32(p + 0x14) & 8) && RD32(th + 0x48) == buf && RD32(th + 0x10) == o10 + RD32(p + 8)) {   /* no flush in between */
+        for (int k = 0; k < 19; k++) WR32(th + 4 * k, snap[k]);
+        if (o18 >= 4) WR32(buf + o18 - 4, w18);
+        WR32(buf + o1c, w1c);
+        static int said;
+        if (said++ < 20) rec_gfx("GAME sprite with its picture still loading not drawn (was a white square), class %08x", RD32(p));
+    }
+}
+
+/* 4a1170: is a resource in memory? (0 = no: its load is queued) - see N_prim_add */
+void N_res_ready(void)
+{
+    rt_wrap_orig("N_res_ready", NULL)();
+    if (!cpu.r[R_EAX]) res_not_ready++;
 }
