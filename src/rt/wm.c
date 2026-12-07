@@ -787,7 +787,9 @@ void wm_get_cursor(int *x, int *y) { *x = last_mx; *y = last_my; }
 void wm_mouse(u32 msg, u32 keys, int x, int y)
 {
     last_mx = x; last_my = y;
-    u32 t = capture_wnd && W(capture_wnd) ? capture_wnd : hit(0, x, y);
+    /* widescreen: the mouse can be left or right of the game's 640 x 480 screen
+       (window.c) - the window under it is found at the screen's edge */
+    u32 t = capture_wnd && W(capture_wnd) ? capture_wnd : hit(0, x < 0 ? 0 : x > 639 ? 639 : x, y);
     if (!t) return;
     int sx, sy;
     screen_pos(W(t), &sx, &sy);

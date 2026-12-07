@@ -395,7 +395,10 @@ static void blit(IDirect3DTexture9 *src, UINT sw, UINT sh, IDirect3DPixelShader9
 }
 
 /* where the 640x480 picture goes in a cw x ch client area */
-static int pic_w = 640, pic_h = 480;   /* shape of the picture being shown (a filling movie: 2:1) */
+static int pic_w = 640, pic_h = 480;
+static int shown_game_w = 640;   /* the game's mouse width for the picture on screen */
+/* window.c: the game's mouse x range (640; 2 x the wide view while the wide 3D picture is shown) */
+int present_game_w(void) { return shown_game_w; }   /* shape of the picture being shown (a filling movie: 2:1) */
 void present_dest_rect(int cw, int ch, int *dx, int *dy, int *dw, int *dh)
 {
     *dx = 0; *dy = 0; *dw = cw; *dh = ch;
@@ -441,6 +444,10 @@ int present_rgb(const u32 *pix, int sw, int sh)
                                             __builtin_return_address(0), __builtin_extract_return_addr(__builtin_return_address(0)));
     /* the shape of the picture: 640x480 (or N x of it) is 4:3; anything else as it is */
     if (sw * 3 == sh * 4) { pic_w = 640; pic_h = 480; } else { pic_w = sw; pic_h = sh; }
+    {   /* widescreen: the game's mouse spans the wide 3D picture (window.c) */
+        extern int wide_w;
+        shown_game_w = d3d_tex && wide_w && sw * 3 != sh * 4 ? 2 * wide_w : 640;
+    }
     if (!d3d_ok) {
         /* the device can be unavailable for a while (another program in
            exclusive fullscreen): try again every 2 seconds, GDI meanwhile */
@@ -590,10 +597,10 @@ void settings_load(void)
     opt_fullscreen = ini_int("video", "Fullscreen", 1, 0, 1);
     opt_filter = ini_int("video", "Filter", 1, 0, 5);   /* plain bilinear: no enhancement by default (user) */
     opt_sharpen = ini_int("video", "Sharpen", 3, 0, 3);
-    opt_fxaa = ini_int("video", "FXAA", 0, 0, 1);
+    opt_fxaa = 0;   /* FXAA and Resolution are no longer in the menu (the user: too many options) */
     opt_aspect = ini_int("video", "Aspect", 0, 0, 2);
     opt_showfps = ini_int("video", "ShowFPS", 0, 0, 1);
-    opt_scale = ini_int("video", "Resolution", 0, 0, 4);
+    opt_scale = 0;
     opt_moviecolor = ini_int("video", "MovieColor", 1, 0, 1);
     opt_moviedeblock = ini_int("video", "MovieDeblock", 1, 0, 1);
     opt_moviedeband = ini_int("video", "MovieDeband", 1, 0, 1);
@@ -635,10 +642,8 @@ static void settings_save(void)
     put("Fullscreen", opt_fullscreen);
     put("Filter", opt_filter);
     put("Sharpen", opt_sharpen);
-    put("FXAA", opt_fxaa);
     put("Aspect", opt_aspect);
     put("ShowFPS", opt_showfps);
-    put("Resolution", opt_scale);
     put("MovieColor", opt_moviecolor);
     put("MovieDeblock", opt_moviedeblock);
     put("MovieDeband", opt_moviedeband);
@@ -673,7 +678,7 @@ static void update_checks(void)
     CheckMenuRadioItem(g_menu, ID_RENDERER, ID_RENDERER + 1, ID_RENDERER + opt_renderer, MF_BYCOMMAND);
 #if WIDESCREEN_ENABLED
     CheckMenuRadioItem(g_menu, ID_WIDE, ID_WIDE + 4, ID_WIDE + opt_wide, MF_BYCOMMAND);
-    CheckMenuItem(g_menu, ID_MOVIEFILLWIDE, MF_BYCOMMAND | (opt_moviefillwide ? MF_CHECKED : MF_UNCHECKED));
+
 #endif
     CheckMenuItem(g_menu, ID_FULLSCREEN, MF_BYCOMMAND | (opt_fullscreen ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(g_menu, ID_SHOWFPS, MF_BYCOMMAND | (opt_showfps ? MF_CHECKED : MF_UNCHECKED));
@@ -727,23 +732,12 @@ static HMENU build_menu(void)
     AppendMenuW(video, MF_POPUP, (UINT_PTR)rdr, L"Re&nderer");
 #if WIDESCREEN_ENABLED
     HMENU widem = CreatePopupMenu();
-    AppendMenuW(widem, MF_STRING, ID_WIDE + 1, L"Match the monitor  (default)");
-    AppendMenuW(widem, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(widem, MF_STRING, ID_WIDE + 1, L"On  (the 3D fills the monitor's width - default)");
     AppendMenuW(widem, MF_STRING, ID_WIDE + 0, L"Off  (original 4:3)");
-    AppendMenuW(widem, MF_STRING, ID_WIDE + 2, L"16:10");
-    AppendMenuW(widem, MF_STRING, ID_WIDE + 3, L"16:9");
-    AppendMenuW(widem, MF_STRING, ID_WIDE + 4, L"21:9");
-    AppendMenuW(widem, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(widem, MF_STRING, ID_MOVIEFILLWIDE, L"Movies fill the wide screen  (zoomed, crops top and bottom)");
-    AppendMenuW(widem, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(widem, MF_STRING | MF_GRAYED, 0, L"The 360-degree views show more at the sides (real picture, not stretched);");
-    AppendMenuW(widem, MF_STRING | MF_GRAYED, 0, L"movies, puzzles and menus stay 4:3 with bars");
     AppendMenuW(video, MF_POPUP, (UINT_PTR)widem, L"&Widescreen");
 #endif
-    AppendMenuW(video, MF_POPUP, (UINT_PTR)res, L"&Resolution");
     AppendMenuW(video, MF_POPUP, (UINT_PTR)asp, L"&Aspect Ratio");
     AppendMenuW(video, MF_POPUP, (UINT_PTR)filt, L"Upscale &Filter");
-    AppendMenuW(video, MF_STRING, ID_FXAA, L"Anti-aliasing (&FXAA)");
     AppendMenuW(video, MF_POPUP, (UINT_PTR)sharp, L"&Sharpening (contrast adaptive)");
     for (int k = 1; k <= 3; k++) { wchar_t t[32]; swprintf(t, 32, L"%d x %d", 640 * k, 480 * k); AppendMenuW(winm, MF_STRING, ID_WIN + k, t); }
     AppendMenuW(view, MF_POPUP, (UINT_PTR)winm, L"&Window Size");
@@ -812,7 +806,7 @@ int present_menu_command(int id)
     else if (id >= ID_ASPECT && id <= ID_ASPECT + 2) opt_aspect = id - ID_ASPECT;
     else if (id == ID_FXAA) opt_fxaa = !opt_fxaa;
     else if (id == ID_MOVIECOLOR) opt_moviecolor = !opt_moviecolor;
-    else if (id >= ID_WIDE && id <= ID_WIDE + 4) opt_wide = id - ID_WIDE;
+    else if (id >= ID_WIDE && id <= ID_WIDE + 4) { opt_wide = id - ID_WIDE; void wide_changed(void); wide_changed(); }
     else if (id == ID_MOVIEFILLWIDE) opt_moviefillwide = !opt_moviefillwide;
     else if (id == ID_MOVIEDEBLOCK) opt_moviedeblock = !opt_moviedeblock;
     else if (id == ID_MOVIEDEBAND) opt_moviedeband = !opt_moviedeband;
@@ -992,4 +986,28 @@ int wide_ext_for(int h)
     int blocks = (int)((extra + 15.0) / 16.0);
     if (blocks > 30) blocks = 30;   /* 21:9 and narrower; the grid holds 63 block columns */
     return blocks * 16;
+}
+
+/* sentient_game.c (N_set_view): the engine's view width for the current
+   Widescreen setting - 320 x 240 widened to the monitor's (or the chosen)
+   shape, even; 0 = off */
+int opt_wide_on(void)
+{
+    if (opt_wide == 0) return 0;
+    double a;
+    switch (opt_wide) {
+    case 2: a = 16.0 / 10.0; break;
+    case 3: a = 16.0 / 9.0; break;
+    case 4: a = 21.0 / 9.0; break;
+    default: {
+        HMONITOR m = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO mi = { sizeof mi };
+        if (!GetMonitorInfoA(m, &mi)) return 0;
+        a = (double)(mi.rcMonitor.right - mi.rcMonitor.left) / (double)(mi.rcMonitor.bottom - mi.rcMonitor.top);
+    }
+    }
+    int w = ((int)(240.0 * a + 0.5)) & ~1;
+    if (w <= 320) return 0;
+    if (w > 640) w = 640;
+    return w;
 }

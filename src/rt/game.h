@@ -6,7 +6,7 @@
 #define GAME_ID    "Sentient"
 #define GAME_ENV   "SENT_"
 /* widescreen (present.c menu): off until the game's 3D gets it */
-#define WIDESCREEN_ENABLED 0
+#define WIDESCREEN_ENABLED 1
 /* the game's CD and files that identify it (installer) */
 #define GAME_DISCS 1
 #define GAME_DISC_FILES { \

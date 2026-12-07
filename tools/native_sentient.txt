@@ -14,3 +14,7 @@
 47e940 N_prim_add wrap
 4a1170 N_res_ready wrap
 4b8290 N_scene_tlv wrap
+45c240 N_set_view wrap
+45d600 N_proj_point wrap
+45d560 N_proj_point2 wrap
+473470 N_ptr_in_view wrap

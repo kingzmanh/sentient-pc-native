@@ -36,7 +36,7 @@ static int pointer_resend;
 void di_mouse_to(int x, int y);
 static void di_motion(u32 glp)
 {
-    int gx = glp & 0xffff, gy = glp >> 16;
+    int gx = (s16)(glp & 0xffff), gy = (s16)(glp >> 16);
     di_mouse_to(gx, gy);
     last_gx = gx; last_gy = gy;
 }
@@ -166,13 +166,16 @@ static int have_frame;
    to the host window like a real mouse (through map_mouse) */
 static LRESULT CALLBACK host_proc(HWND h, UINT m, WPARAM wp, LPARAM lp);
 static void dest_rect(int cw, int ch, int *x, int *y, int *w, int *h);
+int present_game_w(void);   /* the game's mouse width: 640, wider in widescreen (present.c) */
+/* widescreen: the game's mouse x runs -off .. 640 + off (its 4:3 screen is the middle) */
+static int game_off(void) { return (present_game_w() - 640) / 2; }
 static void host_mouse(UINT m, WPARAM wp, int gx, int gy)
 {
     RECT r;
     GetClientRect(hwnd, &r);
     int x, y, w, h;
     dest_rect(r.right, r.bottom, &x, &y, &w, &h);
-    int cx = x + gx * w / 640, cy = y + gy * h / 480;
+    int cx = x + (gx + game_off()) * w / present_game_w(), cy = y + gy * h / 480;
     host_proc(hwnd, m, wp, MAKELPARAM(cx, cy));
 }
 /* test switch SENT_DRAG=ms,dx,dy,steps: hold the right button at the middle
@@ -481,7 +484,7 @@ static int map_mouse(LPARAM lp, u32 *out);
 static void look_begin(LPARAM lp, u32 glp)
 {
     look_on = 1;
-    look_gx = glp & 0xffff; look_gy = glp >> 16;
+    look_gx = (s16)(glp & 0xffff); look_gy = (s16)(glp >> 16);
     look_px = (short)LOWORD(lp); look_py = (short)HIWORD(lp);
     look_anchor.x = look_px; look_anchor.y = look_py;
     if (!hidden && hwnd) {
@@ -504,8 +507,8 @@ static int look_move(LPARAM lp, u32 *out)
         look_px = look_anchor.x; look_py = look_anchor.y;
     }
     look_gx += dx; look_gy += dy;
-    if (look_gx < 0) look_gx = 0;
-    if (look_gx > 639) look_gx = 639;
+    if (look_gx < -game_off()) look_gx = -game_off();
+    if (look_gx > 639 + game_off()) look_gx = 639 + game_off();
     if (look_gy < 0) look_gy = 0;
     if (look_gy > 479) look_gy = 479;
     *out = (u32)look_gx | ((u32)look_gy << 16);
@@ -521,7 +524,7 @@ static void look_end(void)
         GetClientRect(hwnd, &r);
         int x, y, w, h;
         dest_rect(r.right, r.bottom, &x, &y, &w, &h);
-        POINT pt = { x + look_gx * w / 640, y + look_gy * h / 480 };
+        POINT pt = { x + (look_gx + game_off()) * w / present_game_w(), y + look_gy * h / 480 };
         ClientToScreen(hwnd, &pt);
         SetCursorPos(pt.x, pt.y);
     }
@@ -539,13 +542,15 @@ static int map_mouse(LPARAM lp, u32 *out)
        Direct3D frames are 320x240: x scaled by 320 put every SetCursorPos at
        half the x (the pointer jumped left on each click).  A widescreen frame:
        the game's 640 columns are the middle of fw */
-    int fwid = frame_ext && fw > 0 ? fw : 640;
-    int gx = w ? (mx - x) * fwid / w - frame_ext : 0, gy = h ? (my - y) * 480 / h : 0;
-    if (gx < 0) gx = 0;
-    if (gx > 639) gx = 639;
+    int gwid = present_game_w();   /* widescreen: the wide 3D picture is 2 x its view wide */
+    int fwid = frame_ext && fw > 0 ? fw : gwid;
+    int off = game_off();
+    int gx = w ? (mx - x) * fwid / w - frame_ext - off : 0, gy = h ? (my - y) * 480 / h : 0;
+    if (gx < -off) gx = -off;
+    if (gx > 639 + off) gx = 639 + off;
     if (gy < 0) gy = 0;
     if (gy > 479) gy = 479;
-    *out = (u32)gx | ((u32)gy << 16);
+    *out = (u32)(u16)gx | ((u32)(u16)gy << 16);   /* widescreen: x can be negative */
     return mx >= x && mx < x + w && my >= y && my < y + h;
 }
 
@@ -584,21 +589,21 @@ static LRESULT CALLBACK host_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         else map_mouse(lp, &glp);
         {   /* the pointer path, at most every 50 ms */
             static u32 lt;
-            if (now_ms() - lt >= 50) { lt = now_ms(); rec_gfx("mouse at window %d,%d -> game %d,%d%s", (short)LOWORD(lp), (short)HIWORD(lp), glp & 0xffff, glp >> 16, look_on ? " [look]" : ""); }
+            if (now_ms() - lt >= 50) { lt = now_ms(); rec_gfx("mouse at window %d,%d -> game %d,%d%s", (short)LOWORD(lp), (short)HIWORD(lp), (s16)(glp & 0xffff), (s16)(glp >> 16), look_on ? " [look]" : ""); }
         }
-        di_motion(glp); wm_mouse(WM_MOUSEMOVE, (u32)wp, glp & 0xffff, glp >> 16); return 0;
+        di_motion(glp); wm_mouse(WM_MOUSEMOVE, (u32)wp, (s16)(glp & 0xffff), (s16)(glp >> 16)); return 0;
     case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_MBUTTONDOWN: case WM_MBUTTONUP:
         if (look_on) glp = (u32)look_gx | ((u32)look_gy << 16);
         else map_mouse(lp, &glp);
         rec_gfx("mouse %s at window %d,%d -> game %d,%d%s", m == WM_LBUTTONDOWN ? "left down" : m == WM_LBUTTONUP ? "left up" : m == WM_RBUTTONDOWN ? "right down" :
-                m == WM_RBUTTONUP ? "right up" : "middle", (short)LOWORD(lp), (short)HIWORD(lp), glp & 0xffff, glp >> 16, look_on ? " [look]" : "");
+                m == WM_RBUTTONUP ? "right up" : "middle", (short)LOWORD(lp), (short)HIWORD(lp), (s16)(glp & 0xffff), (s16)(glp >> 16), look_on ? " [look]" : "");
         if (m == WM_RBUTTONDOWN && !look_on) look_begin(lp, glp);
         if (m == WM_RBUTTONUP && look_on) look_end();
         di_motion(glp);
         di_mouse_button(m <= WM_LBUTTONUP ? 0 : m <= WM_RBUTTONUP ? 1 : 2, m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN || m == WM_MBUTTONDOWN);
         if (m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN) { win_input_count++; SetCapture(h); keys[m == WM_LBUTTONDOWN ? VK_LBUTTON : VK_RBUTTON] = 0x80; }
         if (m == WM_LBUTTONUP || m == WM_RBUTTONUP) { ReleaseCapture(); keys[m == WM_LBUTTONUP ? VK_LBUTTON : VK_RBUTTON] = 0; }
-        wm_mouse(m, (u32)wp, glp & 0xffff, glp >> 16);
+        wm_mouse(m, (u32)wp, (s16)(glp & 0xffff), (s16)(glp >> 16));
         return 0;
     case WM_SETCURSOR:
         if (LOWORD(lp) == HTCLIENT) { host_set_cursor(cursor_hidden ? NULL : host_cursor ? host_cursor : LoadCursorA(NULL, IDC_ARROW), "WM_SETCURSOR"); return TRUE; }
@@ -783,7 +788,11 @@ void api_SetCursor(void) { u32 o = guest_cursor; win_set_guest_cursor(ARG(0)); R
    NULL; its window class has no cursor) stays invisible - Sentient hides the
    Windows cursor and draws its own, then calls ShowCursor(TRUE) every frame */
 void api_ShowCursor(void) { static int last_n = 0x7fffffff; guest_cursor_count += ARG(0) ? 1 : -1;
-    if ((guest_cursor_count >= 0) != (last_n >= 0)) rec_gfx("cursor: game ShowCursor(%d) -> count %d", ARG(0), guest_cursor_count);
+    if ((guest_cursor_count >= 0) != (last_n >= 0)) {
+        u32 c[6] = { 0 }; int n = 0;
+        for (u32 sp = cpu.r[R_ESP]; sp < cpu.r[R_ESP] + 0x100 && n < 6; sp += 4) { u32 v = RD32(sp); if (v >= 0x401000u && v < 0x4e0000u) c[n++] = v; }
+        rec_gfx("cursor: game ShowCursor(%d) -> count %d (from %08x %08x %08x %08x %08x %08x)", ARG(0), guest_cursor_count, c[0], c[1], c[2], c[3], c[4], c[5]);
+    }
     last_n = guest_cursor_count; win_cursor(guest_cursor_count >= 0 && guest_cursor != 0); RET(guest_cursor_count, 1); }
 /* cursor handles: 0x5xxxx = resource id of sentient.exe, 0x6xxxx = system cursor */
 void api_LoadCursorA(void) { u32 id = ARG(1); RET(ARG(0) ? 0x00050000u | (id & 0xffff) : 0x00060000u | (id & 0xffff), 2); }
@@ -814,7 +823,7 @@ void api_SetCursorPos(void)
         GetClientRect(hwnd, &r);
         int x, y, w, h;
         dest_rect(r.right, r.bottom, &x, &y, &w, &h);
-        POINT p = { x + gx * w / 640, y + gy * h / 480 };
+        POINT p = { x + (gx + game_off()) * w / present_game_w(), y + gy * h / 480 };
         ClientToScreen(hwnd, &p);
         SetCursorPos(p.x, p.y);
     }

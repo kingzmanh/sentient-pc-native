@@ -220,9 +220,27 @@ void N_script_levels(void)
 
 /* recorder: 47e940 = the D3D driver takes a primitive (+0x18 type: 1 = line);
    for lines, the primitive's class and who made it (code addresses on the stack) */
-static int res_not_ready;   /* times 4a1170 said "not in memory yet" */
+int wide_w;   /* widescreen view width (0 = off), set by N_set_view below */
+static int res_not_ready;
+/* res_not_ready: times 4a1170 said "not in memory yet" */
 void N_prim_add(void)
 {
+    {   /* widescreen: the view's size (0x52cad8 view + 0x90, the clip rectangle's source) */
+        extern int wide_w;
+        u32 cb = RD32(0x52cad8);
+        if (wide_w && cb) {
+            u32 co = RD32(RD32(cb + 100) + 4);
+            if ((s16)RD16(co + 0x92 + cb) == 240 && (s16)RD16(co + 0x96 + cb) == 0 && (s16)RD16(co + 0x90 + cb) != wide_w &&
+                (s16)RD16(co + 0x90 + cb) == 320 - 2 * (s16)RD16(co + 0x94 + cb)) {   /* the full view, 4:3 or widened by us */
+                WR16(co + 0x90 + cb, (u16)wide_w);
+                WR16(co + 0x94 + cb, (u16)(s16)(-(wide_w - 320) / 2));
+            }
+        } else if (cb) {   /* widescreen off again: the view back to 4:3 */
+            u32 co = RD32(RD32(cb + 100) + 4);
+            s16 vw = (s16)RD16(co + 0x90 + cb), vx = (s16)RD16(co + 0x94 + cb);
+            if (vw > 320 && (s16)RD16(co + 0x92 + cb) == 240 && vw == 320 - 2 * vx) { WR16(co + 0x90 + cb, 320); WR16(co + 0x94 + cb, 0); }
+        }
+    }
     u32 p = RD32(cpu.r[R_ESP] + 4);
     {   /* recorder: every primitive class once, with its vertex writer (vtable[0]) and colour getter */
         static u32 seen_all[64]; static int na;
@@ -310,6 +328,16 @@ void N_scene_tlv(void)
         u32 P = RD32(RD32(RD32(th - 0x70) + 8) - 0x24 + th);
         int n0 = P ? (s16)RD16(P + 0x40) : 0;
         u32 cb = RD32(0x52cad8), co = cb ? RD32(RD32(cb + 100) + 4) : 0;
+        {   /* recorder: the view's globals (0x52cad8 + 0x90.. and the clip rectangle), when they change */
+            static u32 last[4];
+            u32 cur[4] = { cb ? RD32(co + 0x90 + cb) : 0, cb ? RD32(co + 0x94 + cb) : 0, cb ? RD32(co + 0x98 + cb) : 0, RD32(R - 0x54) };
+            if (memcmp(cur, last, sizeof cur)) {
+                memcpy(last, cur, sizeof cur);
+                rec_gfx("GAME view: +90 %d,%d +94 %d,%d +98 %d,%d | clip w,h %d,%d x,y %d,%d | object %08x+%x",
+                        (s16)cur[0], (s16)(cur[0] >> 16), (s16)cur[1], (s16)(cur[1] >> 16), (s16)cur[2], (s16)(cur[2] >> 16),
+                        (s16)RD16(R - 0x54), (s16)RD16(R - 0x52), (s16)RD16(R - 0x50), (s16)RD16(R - 0x4e), cb, co);
+            }
+        }
         int ox = cb ? (s16)RD16(co + 0x98 + cb) : 0, oy = cb ? (s16)RD16(co + 0x9a + cb) : 0;
         float tw = (float)(s16)RD16(0x57f030) - 1.f, thh = (float)(s16)RD16(0x57f032) - 1.f;
         if ((n0 == 3 || n0 == 4) && tw > 0 && thh > 0)
@@ -340,4 +368,76 @@ void N_scene_tlv(void)
                 }
             }
     }
+}
+
+/* ---------------- widescreen (Video > Widescreen) ----------------
+   Everything stays in the game's own 4:3 coordinates (320 x 240, centre 160):
+   the 3D, its menus and 2D, the mouse.  The visible area is widened to
+   -E .. 320 + E (E = (wide_w - 320) / 2): the clip rectangle (view + 0x90 /
+   + 0x94, N_prim_add) and the engine's point visibility tests (45d600,
+   45d560) take the wider range, the projection is unchanged (so the middle
+   is exactly the 4:3 picture), and d3d.c draws everything E to the right in
+   a wide_w wide picture; the mouse goes -2E .. 640 + 2E (window.c). */
+void N_set_view(void)
+{
+    extern int opt_wide_on(void);
+    u32 w = RD32(cpu.r[R_ESP] + 4), h = RD32(cpu.r[R_ESP] + 8);
+    if (w == 320 && h == 240) {
+        int nw = opt_wide_on();
+        if (nw != wide_w) rec_gfx("GAME view %s (picture %d x 240)", nw ? "widescreen" : "4:3", nw ? nw : 320);
+        wide_w = nw;
+    }
+    rt_wrap_orig("N_set_view", NULL)();
+}
+/* the visibility flag of a projected point (out[3]): 1 = on screen, 2 left, 3 right, 4 above, 5 below, 6 behind */
+static void wide_flag(u32 out, int full)
+{
+    int E = (wide_w - 320) / 2;
+    s16 x = (s16)RD16(out), y = (s16)RD16(out + 2);
+    u16 f = RD16(out + 6);
+    if (full) {
+        if (f == 6 || f == 0) return;   /* behind the eye / too far out: as the game said */
+        if (x >= -E && x < 320 + E && y >= 0 && y < 240) f = 1;
+        else if (x >= 320 + E) f = 3;
+        else if (x < -E) f = 2;
+        else if (y >= 240) f = 5;
+        else f = 4;
+    } else {
+        s16 z = (s16)RD16(out + 4);
+        f = (z > 0x40 && x >= -E && x < 320 + E && y >= 0 && y < 240) ? 1 : 0;
+    }
+    WR16(out + 6, f);
+}
+void N_proj_point(void)   /* 45d600 (cdecl: obj, out, work) */
+{
+    u32 out = RD32(cpu.r[R_ESP] + 8);
+    rt_wrap_orig("N_proj_point", NULL)();
+    if (wide_w) wide_flag(out, 1);
+}
+void N_proj_point2(void)   /* 45d560 (cdecl: obj, out) */
+{
+    u32 out = RD32(cpu.r[R_ESP] + 8);
+    rt_wrap_orig("N_proj_point2", NULL)();
+    if (wide_w) wide_flag(out, 0);
+}
+/* 473470 (thiscall: the pointer, a view): is the pointer (this + 0x18) over
+   the view (+0x20 size, +0x24 place)?  Widescreen: a full-screen view
+   (0,0 640x480) also has the pointer over it in the wide sides, -2E .. 640 + 2E */
+void N_ptr_in_view(void)
+{
+    u32 ptr = cpu.r[R_ECX], view = RD32(cpu.r[R_ESP] + 4);
+    rt_wrap_orig("N_ptr_in_view", NULL)();
+    if (cpu.r[R_EAX] || !wide_w || !view) return;
+    if ((s16)RD16(view + 0x20) != 640 || (s16)RD16(view + 0x22) != 480 || RD32(view + 0x24) != 0) return;
+    int E2 = wide_w - 320;   /* 2E in the game's 640-wide units */
+    s16 x = (s16)RD16(ptr + 0x18), y = (s16)RD16(ptr + 0x1a);
+    if (x >= -E2 && x < 640 + E2 && y >= 0 && y < 479) cpu.r[R_EAX] = 1;
+}
+/* present.c: Video > Widescreen changed - at once, if the game's 3D view is up */
+void wide_changed(void)
+{
+    extern int opt_wide_on(void);
+    if (RD32(0x524f44) != 320 || RD32(0x524f48) != 240) return;   /* not the 320 x 240 game view */
+    wide_w = opt_wide_on();
+    rec_gfx("GAME widescreen %s from the menu (picture %d x 240)", wide_w ? "on" : "off", wide_w ? wide_w : 320);
 }

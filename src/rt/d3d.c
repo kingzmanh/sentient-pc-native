@@ -174,7 +174,12 @@ static int rt_create(void)
        pixel, its D3D driver draws into the top-left 320x240 of the 640x480
        back buffer): that part is the render target, at 2N x - "4x" of the
        640x480 screen = 8x of the game's own resolution */
-    if (rt_w == 640 && rt_h == 480) { rt_w = 320; rt_h = 240; N *= 2; dd_crop_w = 320; dd_crop_h = 240; }
+    if (rt_w == 640 && rt_h == 480) {
+        /* widescreen: the engine's view is wider (sentient_game.c N_set_view);
+           the surface (640 wide) holds it, the render target follows */
+        extern int wide_w;
+        rt_w = wide_w ? wide_w : 320; rt_h = 240; N *= 2; dd_crop_w = 320; dd_crop_h = 240;
+    }
     rt_release();
     if (FAILED(IDirect3DDevice9_CreateTexture(dev, rt_w * N, rt_h * N, 1, D3DUSAGE_RENDERTARGET, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, &rt_tex, NULL))) {
         rt_log("d3d: render target %dx%d failed\n", rt_w * N, rt_h * N);
@@ -218,11 +223,13 @@ static void sync_2d(void)
     if (!rt_s || !ov_tex) return;
     u32 mem; int w, h, pitch, bpp;
     if (!dd_surf_info(rt_surf, &mem, &w, &h, &pitch, &bpp) || w < rt_w || h < rt_h) return;
-    int x0 = rt_w, y0 = rt_h, x1 = -1, y1 = -1;
+    /* widescreen: right of column 320 the surface holds other things of the game's */
+    int gw = rt_w > 320 ? 320 : rt_w;
+    int x0 = gw, y0 = rt_h, x1 = -1, y1 = -1;
     for (int y = 0; y < rt_h; y++) {
         const u16 *m = (const u16 *)(MEM + mem + y * pitch), *s = snap + y * rt_w;
-        if (!memcmp(m, s, rt_w * 2)) continue;
-        for (int x = 0; x < rt_w; x++) if (m[x] != s[x]) { if (x < x0) x0 = x; if (x > x1) x1 = x; }
+        if (!memcmp(m, s, gw * 2)) continue;
+        for (int x = 0; x < gw; x++) if (m[x] != s[x]) { if (x < x0) x0 = x; if (x > x1) x1 = x; }
         if (y < y0) y0 = y;
         y1 = y;
     }
@@ -266,7 +273,9 @@ static void sync_2d(void)
     IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
     IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
     float u0 = 0, v0 = 0, u1 = (float)(x1 + 1 - x0) / rt_w, v1 = (float)(y1 + 1 - y0) / rt_h;
-    float X0 = x0 * N - 0.5f, Y0 = y0 * N - 0.5f, X1 = (x1 + 1) * N - 0.5f, Y1 = (y1 + 1) * N - 0.5f;
+    int E = (rt_w - 320) / 2;   /* widescreen: the game's 4:3 picture is the middle */
+    if (E < 0) E = 0;
+    float X0 = (x0 + E) * N - 0.5f, Y0 = y0 * N - 0.5f, X1 = (x1 + 1 + E) * N - 0.5f, Y1 = (y1 + 1) * N - 0.5f;
     struct { float x, y, z, w, u, v; } q[4] = {
         { X0, Y0, 0, 1, u0, v0 }, { X1, Y0, 0, 1, u1, v0 }, { X0, Y1, 0, 1, u0, v1 }, { X1, Y1, 0, 1, u1, v1 } };
     IDirect3DDevice9_DrawPrimitiveUP(dev, D3DPT_TRIANGLESTRIP, 2, q, sizeof q[0]);
@@ -285,10 +294,12 @@ static void resolve(void)
     if (FAILED(IDirect3DDevice9_GetRenderTargetData(dev, small_s, sys_s))) return;
     D3DLOCKED_RECT lr;
     if (FAILED(IDirect3DSurface9_LockRect(sys_s, &lr, NULL, D3DLOCK_READONLY))) return;
+    int gw = rt_w > 320 ? 320 : rt_w;   /* widescreen: the game's surface is its only right of 320 */
+    int gE = rt_w > 320 ? (rt_w - 320) / 2 : 0;   /* ... and its 4:3 picture is the middle of ours */
     for (int y = 0; y < rt_h; y++) {
-        const u32 *s = (const u32 *)((const u8 *)lr.pBits + y * lr.Pitch);
+        const u32 *s = (const u32 *)((const u8 *)lr.pBits + y * lr.Pitch) + gE;
         u16 *m = (u16 *)(MEM + mem + y * pitch);
-        for (int x = 0; x < rt_w; x++) {
+        for (int x = 0; x < gw; x++) {
             u32 c = s[x];
             m[x] = (u16)(((c >> 8) & 0xf800) | ((c >> 5) & 0x07e0) | ((c >> 3) & 0x001f));
         }
@@ -568,6 +579,21 @@ static void flush_tris(void)
     int minv = 65535, maxv = 0;
     for (int i = 0; i < nidx; i++) { if (idx[i] < minv) minv = idx[i]; if (idx[i] > maxv) maxv = idx[i]; }
     float umin = 1e30f, umax = -1e30f, vmin = 1e30f, vmax = -1e30f;
+    /* widescreen: everything is in the game's 4:3 coordinates, the visible area
+       -E .. 320 + E (sentient_game.c): drawn E to the right; a full-width 2D
+       triangle (x 0 and 320: black background, alarm pulse, fades) covers the
+       wide picture */
+    static unsigned char vfull[MAXV];   /* per vertex: part of a full-width triangle (x 0 and x 320) */
+    if (rt_w > 320) {
+        for (int i = minv; i <= maxv; i++) vfull[i] = 0;
+        for (int k = 0; k + 2 < nidx; k += 3) {
+            int a = idx[k], b = idx[k + 1], c = idx[k + 2];
+            if (verts[a].s == 1 || verts[b].s == 1 || verts[c].s == 1) continue;   /* the 3D scene: never */
+            int z0 = verts[a].x == 0.f || verts[b].x == 0.f || verts[c].x == 0.f;
+            int z3 = verts[a].x == 320.f || verts[b].x == 320.f || verts[c].x == 320.f;
+            if (z0 && z3) vfull[a] = vfull[b] = vfull[c] = 1;
+        }
+    }
     for (int i = minv; i <= maxv; i++) {
         if (verts[i].u < umin) umin = verts[i].u;
         if (verts[i].u > umax) umax = verts[i].u;
@@ -609,12 +635,16 @@ static void flush_tris(void)
            pixel centres).  (x + 0.5) * N shifted the whole picture half a game
            pixel right and down: a black strip at the left and top edges.
            Lines (below) go through pixel centres and keep (x + 0.5) * N. */
-        dv[i].x = verts[i].x * N - 0.5f;
+        int E = (rt_w - 320) / 2;
+        dv[i].x = (verts[i].x + E) * N - 0.5f;
         dv[i].y = verts[i].y * N - 0.5f;
         /* the game clips its 3D scene at x = 319 / y = 239, so its last
            column and row stay black (1 pixel at 320x240, a strip at N x):
            a vertex exactly on that clip edge reaches the picture's edge */
-        if (rt_w == 320 && verts[i].x > 318.99f && verts[i].x < 319.01f) dv[i].x = 320.f * N - 0.5f;
+        if (rt_h == 240 && verts[i].x + E > rt_w - 1.01f && verts[i].x + E < rt_w - 0.99f) dv[i].x = (float)rt_w * N - 0.5f;
+        /* widescreen: the game's full-picture 2D quads (black background, the red
+           alarm pulse) end at its 4:3 width - they cover the wide picture */
+        if (rt_w > 320 && vfull[i]) dv[i].x = verts[i].x == 320.f ? (float)rt_w * N - 0.5f : verts[i].x == 0.f ? -0.5f : dv[i].x;
         if (rt_h == 240 && verts[i].y > 238.99f && verts[i].y < 239.01f) dv[i].y = 240.f * N - 0.5f;
     }
     if (rs[27] && !rs[1]) {   /* recorder: untextured see-through shapes (overlays) - colours + blend modes when they change */
@@ -724,6 +754,14 @@ static void execute(EB *e)
     u32 base = e->mem;
     u32 voff = e->ed[1], vcnt = e->ed[2], ioff = e->ed[3], ilen = e->ed[4];
     if (!rt_s && !rt_create()) return;
+    {   /* the widescreen width changed (Video > Widescreen, a new view): a new render target */
+        extern int wide_w;
+        int want = wide_w ? wide_w : 320;
+        if (rt_h == 240 && rt_w != want && (rt_w == 320 || rt_w == want || rt_w > 320)) {
+            rec_gfx("D3D render target width %d -> %d (widescreen)", rt_w, want);
+            if (!rt_create()) return;
+        }
+    }
     sync_2d();
     IDirect3DDevice9_BeginScene(dev);
     set_target();
@@ -768,6 +806,7 @@ static void execute(EB *e)
                 for (u32 j = 0; j < n && f + j < MAXV; j++) {
                     TLV v = verts[f + j];
                     if (!(v.rhw > 0.f)) v.rhw = 1.f;   /* see flush_tris */
+                    v.x += (rt_w - 320) / 2;           /* widescreen: E to the right */
                     float x0 = floorf(v.x) * N, y0 = floorf(v.y) * N, x1 = x0 + N, y1 = y0 + N;
                     TLV c[4] = { v, v, v, v };
                     c[0].x = x0; c[0].y = y0; c[1].x = x1; c[1].y = y0; c[2].x = x0; c[2].y = y1; c[3].x = x1; c[3].y = y1;
@@ -787,6 +826,7 @@ static void execute(EB *e)
                 if (a >= MAXV || b >= MAXV) continue;
                 TLV l[2] = { verts[a], verts[b] };
                 for (int k = 0; k < 2; k++) if (!(l[k].rhw > 0.f)) l[k].rhw = 1.f;   /* see flush_tris */
+                for (int k = 0; k < 2; k++) l[k].x += (rt_w - 320) / 2;   /* widescreen: E to the right */
                 {   /* recorder: where each line is (only when the set changes) */
                     static float last[64][4];
                     static u32 lastc[64];
@@ -998,6 +1038,8 @@ static void v_Clear(void)
     for (u32 k = 0; k < n; k++) {
         rr[k].x1 = (s32)RD32(r + 16 * k) * N; rr[k].y1 = (s32)RD32(r + 16 * k + 4) * N;
         rr[k].x2 = (s32)RD32(r + 16 * k + 8) * N; rr[k].y2 = (s32)RD32(r + 16 * k + 12) * N;
+        /* widescreen: the game clears its 4:3 view (320 x 240) - the whole wide picture */
+        if (rt_w > 320 && rr[k].x1 == 0 && rr[k].x2 == 320 * N) rr[k].x2 = rt_w * N;
     }
     IDirect3DDevice9_BeginScene(dev);
     set_target();
