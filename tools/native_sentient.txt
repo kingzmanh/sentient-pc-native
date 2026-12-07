@@ -13,3 +13,4 @@
 465340 N_script_levels wrap
 47e940 N_prim_add wrap
 4a1170 N_res_ready wrap
+4b8290 N_scene_tlv wrap

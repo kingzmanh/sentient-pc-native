@@ -529,6 +529,7 @@ static int states_dirty = 1;
 static int rc_tris, rc_points, rc_lines, rc_states, rc_tex[8], rc_ntex, rc_blend;   /* recorder: this Execute */
 static float rc_zmin, rc_zmax, rc_wmin, rc_wmax;   /* recorder: depth and rhw of this Execute's triangles */
 static int rc_zout, rc_persp;
+static u32 rc_hist[8], rc_hn, rc_tint, rc_sr, rc_sg, rc_sb;   /* + tinted vertices (channels differ by > 8), colour sums */   /* recorder: brightest-channel histogram of textured vertices (8 bins of 32) */
 static u32 rc_dmax, rc_samin = 255, rc_samax, rc_fog, rc_spec, rc_mb;   /* recorder: brightest diffuse channel, specular alpha range, fog/specular on, map blends seen */                     /* vertices with z outside 0..1; TEXTUREPERSPECTIVE values seen (bit 0 = off, 1 = on) */
 static u32 exec_ra, exec_sp;   /* recorder: who called Execute */
 static void flush_tris(void)
@@ -566,6 +567,12 @@ static void flush_tris(void)
             if ((c >> 8 & 0xff) > m) m = c >> 8 & 0xff;
             if ((c & 0xff) > m) m = c & 0xff;
             if (m > rc_dmax) rc_dmax = m;
+            if (rs[1]) {
+                u32 r = c >> 16 & 0xff, g = c >> 8 & 0xff, b = c & 0xff, mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                rc_hist[m >> 5]++; rc_hn++;
+                if (m - mn > 8) rc_tint++;
+                rc_sr += r; rc_sg += g; rc_sb += b;
+            }
             u32 sa = verts[i].s >> 24;
             if (sa < rc_samin) rc_samin = sa;
             if (sa > rc_samax) rc_samax = sa;
@@ -624,6 +631,23 @@ static void flush_tris(void)
             memcpy(seen[nseen++], key, sizeof key);
             rt_log("d3d draw: mapblend %u blend %u src %u dst %u tex %u colour %08x specular %08x fog %u spec %u alphatest %u\n", rs[21], rs[27], rs[19], rs[20], rs[1],
                    verts[idx[0]].c, verts[idx[0]].s, rs[28], rs[29], rs[15]);
+        }
+    }
+    {   /* the 3D scene's colours are PlayStation-style (0x80 = normal, see
+           N_scene_tlv in sentient_game.c): texture * colour * 2.  Other vertices
+           in the same batch (full-range colours) are halved to stay the same. */
+        int ps = 0;
+        for (int i = minv; i <= maxv; i++) if (verts[i].s == 1) { ps = 1; break; }
+        u32 mb = rs[21] ? rs[21] : 2;
+        int modu = rs[1] && (mb == 2 || mb == 4 || mb == 6) && tex_get((int)rs[1]);
+        int x2 = ps && modu;
+        if (modu) IDirect3DDevice9_SetTextureStageState(dev, 0, D3DTSS_COLOROP, x2 ? D3DTOP_MODULATE2X : D3DTOP_MODULATE);
+        for (int i = minv; i <= maxv; i++) {
+            dv[i].s = 0;
+            if (x2 && verts[i].s != 1) {
+                u32 c = dv[i].c;
+                dv[i].c = (c & 0xff000000u) | ((c >> 1) & 0x007f7f7fu);
+            }
         }
     }
     {   /* Smooth textures: a polygon whose texture coordinates stay inside the
@@ -691,6 +715,7 @@ static void execute(EB *e)
     nidx = 0;
     rc_tris = rc_points = rc_lines = rc_states = rc_ntex = rc_blend = 0;
     rc_zmin = rc_wmin = 1e30f; rc_zmax = rc_wmax = -1e30f; rc_zout = rc_persp = 0;
+    memset(rc_hist, 0, sizeof rc_hist); rc_hn = rc_tint = rc_sr = rc_sg = rc_sb = 0;
     rc_dmax = 0; rc_samin = 255; rc_samax = 0; rc_fog = rc_spec = rc_mb = 0;
     u32 p = base + ioff, end = base + ioff + ilen;
     while (p < end) {
@@ -817,10 +842,13 @@ static void execute(EB *e)
     {
         char tl[64] = "";
         for (int k = 0; k < rc_ntex; k++) snprintf(tl + strlen(tl), sizeof tl - strlen(tl), "%s%d", k ? "," : "", rc_tex[k]);
-        rec_gfx("D3D draw device %d: %d triangles (%d blended) %d points %d lines, %d state changes, %u vertices, textures %s | z %.4f..%.4f (%d outside 0..1) rhw %g..%g perspective %s | diffuse max %02x, specular alpha %02x..%02x, fog %u (colour %06x), specular %u, mapblends %x", curdev,
+        rec_gfx("D3D draw device %d: %d triangles (%d blended) %d points %d lines, %d state changes, %u vertices, textures %s | z %.4f..%.4f (%d outside 0..1) rhw %g..%g perspective %s | diffuse max %02x, specular alpha %02x..%02x, fog %u (colour %06x), specular %u, mapblends %x | light %% per 32: %u %u %u %u %u %u %u %u, tinted %u%%, mean %02x%02x%02x", curdev,
                 rc_tris, rc_blend, rc_points, rc_lines, rc_states, vcnt, rc_ntex ? tl : "none", rc_tris ? rc_zmin : 0.f, rc_tris ? rc_zmax : 0.f, rc_zout,
                 rc_tris ? rc_wmin : 0.f, rc_tris ? rc_wmax : 0.f, rc_persp == 3 ? "off+on" : rc_persp == 2 ? "on" : rc_persp == 1 ? "off" : "-",
-                rc_dmax, rc_samin, rc_samax, rc_fog, rs[34] & 0xffffff, rc_spec, rc_mb);
+                rc_dmax, rc_samin, rc_samax, rc_fog, rs[34] & 0xffffff, rc_spec, rc_mb,
+                rc_hn ? rc_hist[0] * 100 / rc_hn : 0, rc_hn ? rc_hist[1] * 100 / rc_hn : 0, rc_hn ? rc_hist[2] * 100 / rc_hn : 0, rc_hn ? rc_hist[3] * 100 / rc_hn : 0,
+                rc_hn ? rc_hist[4] * 100 / rc_hn : 0, rc_hn ? rc_hist[5] * 100 / rc_hn : 0, rc_hn ? rc_hist[6] * 100 / rc_hn : 0, rc_hn ? rc_hist[7] * 100 / rc_hn : 0,
+                rc_hn ? rc_tint * 100 / rc_hn : 0, rc_hn ? rc_sr / rc_hn : 0, rc_hn ? rc_sg / rc_hn : 0, rc_hn ? rc_sb / rc_hn : 0);
     }
 }
 

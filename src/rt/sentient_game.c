@@ -224,6 +224,17 @@ static int res_not_ready;   /* times 4a1170 said "not in memory yet" */
 void N_prim_add(void)
 {
     u32 p = RD32(cpu.r[R_ESP] + 4);
+    {   /* recorder: every primitive class once, with its vertex writer (vtable[0]) and colour getter */
+        static u32 seen_all[64]; static int na;
+        u32 vt = RD32(p);
+        int k = 0;
+        while (k < na && seen_all[k] != vt) k++;
+        if (k == na && na < 64) {
+            seen_all[na++] = vt;
+            rec_gfx("D3D primitive class %08x type %u flags %x verts %u: writer %08x, vt+4 %08x vt+8 %08x vt+c %08x", vt, RD32(p + 0x18), RD32(p + 0x14), RD32(p + 8),
+                    RD32(vt), RD32(vt + 4), RD32(vt + 8), RD32(vt + 12));
+        }
+    }
     if (RD32(p + 0x18) == 1) {
         static u32 seen[16]; static int ns;
         u32 vt = RD32(p);
@@ -265,4 +276,22 @@ void N_res_ready(void)
 {
     rt_wrap_orig("N_res_ready", NULL)();
     if (!cpu.r[R_EAX]) res_not_ready++;
+}
+
+/* 4b8290 (thiscall: dest TLVs, dest instructions, first index) writes the 3D
+   scene's triangles: x, y, draw order as z, rhw 0, and the PlayStation-style
+   colour bytes of the primitive as the diffuse colour - 0x80 = normal
+   brightness, up to 2x (texture * colour / 128, as on the PlayStation and in
+   the game's own software renderer).  Direct3D's MODULATE divides by 255:
+   every lit surface came out at half brightness and the tinted lights could
+   not brighten anything.  The writer leaves the specular colour 0 and the game
+   never turns specular on: its vertices are marked there (1), and d3d.c draws
+   marked textured triangles with MODULATE2X. */
+void N_scene_tlv(void)
+{
+    u32 th = cpu.r[R_ECX], dest = RD32(cpu.r[R_ESP] + 4);
+    rt_wrap_orig("N_scene_tlv", NULL)();
+    u32 n = RD32(RD32(RD32(th - 0x70) + 0x18) - 0x68 + th);
+    if (n > 8) n = 8;
+    for (u32 k = 0; k < n; k++) WR32(dest + k * 32 + 20, 1);
 }
