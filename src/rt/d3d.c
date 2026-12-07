@@ -527,8 +527,18 @@ static void flush_tris(void)
     for (int i = 0; i < nidx; i++) { if (idx[i] < minv) minv = idx[i]; if (idx[i] > maxv) maxv = idx[i]; }
     for (int i = minv; i <= maxv; i++) {
         dv[i] = verts[i];
-        dv[i].x = (verts[i].x + 0.5f) * N - 0.5f;
-        dv[i].y = (verts[i].y + 0.5f) * N - 0.5f;
+        /* a triangle edge at game x covers the game pixels whose centres
+           are inside, as at 320x240: x maps to x * N (- 0.5 for Direct3D 9's
+           pixel centres).  (x + 0.5) * N shifted the whole picture half a game
+           pixel right and down: a black strip at the left and top edges.
+           Lines (below) go through pixel centres and keep (x + 0.5) * N. */
+        dv[i].x = verts[i].x * N - 0.5f;
+        dv[i].y = verts[i].y * N - 0.5f;
+        /* the game clips its 3D scene at x = 319 / y = 239, so its last
+           column and row stay black (1 pixel at 320x240, a strip at N x):
+           a vertex exactly on that clip edge reaches the picture's edge */
+        if (rt_w == 320 && verts[i].x > 318.99f && verts[i].x < 319.01f) dv[i].x = 320.f * N - 0.5f;
+        if (rt_h == 240 && verts[i].y > 238.99f && verts[i].y < 239.01f) dv[i].y = 240.f * N - 0.5f;
     }
     if (rs[27] && !rs[1]) {   /* recorder: untextured see-through shapes (overlays) - colours + blend modes when they change */
         static u32 last[6];
