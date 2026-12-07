@@ -21,6 +21,9 @@ static u32 str_cmdline, str_env, str_envw;
 const char *gstr(u32 a) { return a ? (const char *)MEM + a : NULL; }
 
 u32 now_ms(void) { return timeGetTime(); }
+/* the game's clock stood still this long (ms): the loading screen hold
+   (ddraw.c) - its own timers then go on where they were */
+u32 guest_clock_paused;
 
 /* ---------------- paths ---------------- */
 /* The game sees C:\RING (the install folder, rt_root\hd) and the CD in
@@ -416,7 +419,7 @@ static void api_SetErrorMode(void) { RET(0, 1); }
 static void api_SetConsoleCtrlHandler(void) { RET(1, 2); }
 
 /* ---------------- WINMM ---------------- */
-static void api_timeGetTime(void) { timers_poll(); RET(now_ms(), 0); }
+static void api_timeGetTime(void) { timers_poll(); RET(now_ms() - guest_clock_paused, 0); }
 static void api_timeBeginPeriod(void) { RET(0, 1); }
 static void api_timeEndPeriod(void) { RET(0, 1); }
 

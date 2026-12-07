@@ -103,6 +103,12 @@ void api_QueryPerformanceCounter(void)
     static u32 n;
     LARGE_INTEGER c;
     QueryPerformanceCounter(&c);
+    {   /* the loading screen hold paused the game's clock (ddraw.c) */
+        extern u32 guest_clock_paused;
+        static LARGE_INTEGER f;
+        if (!f.QuadPart) QueryPerformanceFrequency(&f);
+        c.QuadPart -= (LONGLONG)guest_clock_paused * f.QuadPart / 1000;
+    }
     WR64(ARG(0), c.QuadPart);
     if ((++n & 255) == 0) thr_yield();
     RET(1, 1);

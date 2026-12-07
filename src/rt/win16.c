@@ -103,7 +103,7 @@ void api__llseek(void)
     RET(SetFilePointer(f, (LONG)ARG(1), NULL, ARG(2)), 3);
 }
 
-void api_GetTickCount(void) { void timers_poll(void); timers_poll(); RET(now_ms(), 0); }
+void api_GetTickCount(void) { void timers_poll(void); timers_poll(); extern u32 guest_clock_paused; RET(now_ms() - guest_clock_paused, 0); }
 
 /* SHFileOperationA(SHFILEOPSTRUCTA *): hwnd, wFunc, pFrom, pTo, fFlags... -
    the game copies / deletes save files with it */

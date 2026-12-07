@@ -92,6 +92,43 @@ void ddraw_flush(void)
     if (present_pending && now_ms() - last_present >= 5) present_now();
 }
 
+/* Loading screens (the user asked for at least 3 s): the game shows its
+   "loading" picture about 1.5 s and fades it out by its own clock.  When the
+   picture is first up at full brightness - the yellow word "loading" at
+   114..185, 182..201 of the 320x240 picture, black corners - it stays 1.5 s
+   longer, and the game's clock stands still meanwhile (guest_clock_paused),
+   so its animation and fade then go on as before: about 3 s in all. */
+static void loading_hold(const u8 *pix, int pitch)
+{
+    static u32 last;
+    u32 t = now_ms();
+    if (last && t - last < 8000) return;
+    int yellow = 0, dark = 1;
+    for (int y = 178; y < 206; y++) {
+        const u16 *row = (const u16 *)(pix + y * pitch);
+        for (int x = 108; x < 192; x++) {
+            u16 c = row[x];
+            int r = (c >> 11) << 3, g = ((c >> 5) & 63) << 2, b = (c & 31) << 3;
+            if (r > 150 && g > 130 && b < 150 && r > b + 50) yellow++;
+        }
+    }
+    for (int y = 0; y < 240 && dark; y += 239)
+        for (int x = 0; x < 320; x += 319) {
+            u16 c = ((const u16 *)(pix + y * pitch))[x];
+            if (c & 0xe71c) dark = 0;
+        }
+    if (yellow < 80 || !dark) return;
+    last = t;
+    extern u32 guest_clock_paused;
+    rec_gfx("loading screen up: held 1.5 s with the game's clock stopped (%d yellow pixels)", yellow);
+    while (now_ms() - t < 1500) {
+        MSG m;
+        while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageA(&m); }
+        Sleep(10);
+    }
+    guest_clock_paused += now_ms() - t;
+}
+
 static void present_now(void)
 {
     present_pending = 0;
@@ -101,6 +138,20 @@ static void present_now(void)
         extern int dd_crop_w, dd_crop_h, dd_crop_x, dd_crop_y;
         rec_gfx("screen: game's own picture of the primary (%dx%d %d-bit, part shown %d,%d %dx%d) after %08x", primary->w, primary->h, primary->bpp,
                 dd_crop_x, dd_crop_y, dd_crop_w ? dd_crop_w : primary->w, dd_crop_h ? dd_crop_h : primary->h, RD32(cpu.r[R_ESP]));
+        {   /* recorder: the game's code addresses on the stack, each new chain once */
+            static u32 seen[48][10]; static int ns;
+            u32 ch[10] = { 0 }; int n = 0;
+            for (u32 sp = cpu.r[R_ESP]; sp < cpu.r[R_ESP] + 0x300 && n < 10; sp += 4) {
+                u32 v = RD32(sp);
+                if (v >= 0x401000u && v < 0x4e0000u) ch[n++] = v;
+            }
+            int k = 0;
+            while (k < ns && memcmp(seen[k], ch, sizeof ch)) k++;
+            if (k == ns && ns < 48) {
+                memcpy(seen[ns++], ch, sizeof ch);
+                rec_gfx("screen: 2D picture stack %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x", ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7], ch[8], ch[9]);
+            }
+        }
     }
     static int pdbg = -1;
     if (pdbg < 0) pdbg = getenv(ENV("PRESENTDEBUG")) != NULL;
@@ -120,6 +171,7 @@ static void present_now(void)
                 int cx = w < primary->w && dd_crop_x + w <= primary->w ? dd_crop_x : 0;
                 int cy = h < primary->h && dd_crop_y + h <= primary->h ? dd_crop_y : 0;
                 present_frame16(MEM + primary->mem + cy * primary->pitch + cx * 2, primary->pitch, w, h);
+                if (!d3d_use_frame && w == 320 && h == 240) loading_hold(MEM + primary->mem + cy * primary->pitch + cx * 2, primary->pitch);
             }
         }
     }
