@@ -441,3 +441,47 @@ void wide_changed(void)
     wide_w = opt_wide_on();
     rec_gfx("GAME widescreen %s from the menu (picture %d x 240)", wide_w ? "on" : "off", wide_w ? wide_w : 320);
 }
+
+/* 463638 / 4636f5 (cdecl: source vertices, destination 0x5389a8, segments):
+   the engine's vertex transform.  Each destination vertex (32 bytes: x y z,
+   screen x at +0xc, y at +0xe, bits at +0x10) gets screen bits: 0x20 left of
+   0, 0x10 right of 320, 2 / 1 beyond the guard band (256 more); a polygon
+   with every vertex off one side is dropped.  Widescreen: the side bits are
+   worked out again for -E .. 320 + E, so the sides get their polygons. */
+static void wide_xform_bits(u32 dst, u32 segs)
+{
+    int E = (wide_w - 320) / 2;
+    u32 n = RD32(segs);
+    if (n > 256) return;
+    static int said;
+    for (u32 i = 0; i < n; i++) {
+        u32 u = RD32(segs + 4 + 4 * i);
+        if (!u) continue;
+        u32 start = u & 0xffff, cnt = u >> 16;
+        if (cnt > 8192) continue;
+        if (said < 3) { said++; rec_gfx("GAME transform: %u segment(s), first %u vertices from %u (widescreen side bits)", n, cnt, start); }
+        for (u32 v = start; v < start + cnt; v++) {
+            u32 a = dst + v * 32;
+            if ((s32)RD32(a + 8) < 1) continue;   /* behind the eye: as the game said */
+            int x = (s16)RD16(a + 0xc);
+            u32 f = RD32(a + 0x10) & ~0x33u;
+            if (x < -E - 0xff) f |= 2;
+            if (x < -E) f |= 0x20;
+            if (x >= 320 + E) f |= 0x10;
+            if (x >= 320 + E + 0x100) f |= 1;
+            WR32(a + 0x10, f);
+        }
+    }
+}
+void N_xform(void)
+{
+    u32 dst = RD32(cpu.r[R_ESP] + 8), segs = RD32(cpu.r[R_ESP] + 12);
+    rt_wrap_orig("N_xform", NULL)();
+    if (wide_w && dst && segs) wide_xform_bits(dst, segs);
+}
+void N_xform2(void)
+{
+    u32 dst = RD32(cpu.r[R_ESP] + 8), segs = RD32(cpu.r[R_ESP] + 12);
+    rt_wrap_orig("N_xform2", NULL)();
+    if (wide_w && dst && segs) wide_xform_bits(dst, segs);
+}

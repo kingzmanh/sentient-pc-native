@@ -367,8 +367,11 @@ void d3d_show(u32 back, u32 prim)
        frames (movies) go too: that part is what gets shown (dd_crop_w/h) */
     if (dd_surf_info(back, &bm, &bw, &bh, &bp, &bb) && dd_surf_info(prim, &pm, &pw, &ph, &pp, &pb) && bb == pb && pw >= rt_w && ph >= rt_h) {
         int ox = 0, oy = 0;
-        dd_crop_w = rt_w; dd_crop_h = rt_h; dd_crop_x = dd_crop_y = 0;
-        for (int y = 0; y < rt_h; y++) memcpy(MEM + pm + (oy + y) * pp + ox * pb / 8, MEM + bm + y * bp, rt_w * bb / 8);
+        /* widescreen: the game's own 2D pictures (loading screen, quotes) stay
+           320 wide - only our 3D picture is wider */
+        int gw = rt_w > 320 ? 320 : rt_w;
+        dd_crop_w = gw; dd_crop_h = rt_h; dd_crop_x = dd_crop_y = 0;
+        for (int y = 0; y < rt_h; y++) memcpy(MEM + pm + (oy + y) * pp + ox * pb / 8, MEM + bm + y * bp, gw * bb / 8);
     }
     active = 1;
     dd_present_d3d();

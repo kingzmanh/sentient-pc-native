@@ -18,3 +18,5 @@
 45d600 N_proj_point wrap
 45d560 N_proj_point2 wrap
 473470 N_ptr_in_view wrap
+463638 N_xform wrap
+4636f5 N_xform2 wrap
