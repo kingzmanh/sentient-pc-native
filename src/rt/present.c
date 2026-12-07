@@ -27,7 +27,9 @@ int opt_panosharp = 1;
 /* widescreen 360-degree views: 0 = off (4:3), 1 = match the monitor, 2 = 16:10, 3 = 16:9, 4 = 21:9 */
 int opt_wide = WIDESCREEN_ENABLED;
 int opt_moviefillwide = 0;   /* movies zoomed to the wide shape (crops top / bottom) */
-int opt_render = 4;       /* internal resolution of the live 3D (1 = original) */   /* movies from the decoder in 24-bit colour instead of the game's 16-bit copy */
+int opt_render = 4;       /* internal resolution of the 3D: N x the 640x480 screen (d3d.c: 2N x the game's 320x240) */
+int opt_texsmooth = 1;    /* Direct3D textures filtered (bilinear) instead of the game's nearest */
+int opt_renderer = 1;     /* 1 = Direct3D (sharp N x 3D), 0 = the game's software renderer (the original look); next start */
 static char ini_path[700];
 static HWND hwnd;
 static IDirect3D9 *d3d;
@@ -589,6 +591,9 @@ void settings_load(void)
         opt_moviecolor = strchr(m, 'c') != NULL; opt_moviedeblock = strchr(m, 'b') != NULL; opt_moviedeband = strchr(m, 'd') != NULL;
     }
     opt_render = ini_int("video", "RenderScale", 4, 1, 4);
+    opt_texsmooth = ini_int("video", "SmoothTextures", 1, 0, 1);
+    opt_renderer = ini_int("video", "Renderer", 1, 0, 1);
+    if (getenv(ENV("TEXSMOOTH"))) opt_texsmooth = atoi(getenv(ENV("TEXSMOOTH")));
     if (getenv(ENV("RENDER"))) opt_render = atoi(getenv(ENV("RENDER")));
     if (getenv(ENV("SCALE"))) opt_scale = atoi(getenv(ENV("SCALE"))) & 7;
     if (opt_scale > 4) opt_scale = 4;
@@ -622,11 +627,13 @@ static void settings_save(void)
     put("MovieFillWidescreen", opt_moviefillwide);
 #endif
     put("RenderScale", opt_render);
+    put("SmoothTextures", opt_texsmooth);
+    put("Renderer", opt_renderer);
 }
 
 /* ---------------- menu bar ---------------- */
 enum { ID_FILTER = 1000, ID_SHARP = 1010, ID_FXAA = 1020, ID_ASPECT = 1030, ID_WIN = 1040, ID_FULLSCREEN = 1050,
-       ID_SHOWFPS = 1051, ID_CONTROLS = 1060, ID_ABOUT = 1061, ID_SCALE = 1070, ID_MOVIECOLOR = 1080, ID_RENDER = 1090, ID_MOVIEFULL = 1081, ID_MOVIEDEBLOCK = 1082, ID_MOVIEDEBAND = 1083, ID_WIDE = 1100, ID_MOVIEFILLWIDE = 1084 };
+       ID_SHOWFPS = 1051, ID_CONTROLS = 1060, ID_ABOUT = 1061, ID_SCALE = 1070, ID_MOVIECOLOR = 1080, ID_RENDER = 1090, ID_MOVIEFULL = 1081, ID_MOVIEDEBLOCK = 1082, ID_MOVIEDEBAND = 1083, ID_WIDE = 1100, ID_MOVIEFILLWIDE = 1084, ID_TEXSMOOTH = 1110, ID_RENDERER = 1120 };
 static HMENU g_menu;
 static WINDOWPLACEMENT wpl = { sizeof wpl };
 
@@ -641,6 +648,8 @@ static void update_checks(void)
     CheckMenuItem(g_menu, ID_MOVIEDEBLOCK, MF_BYCOMMAND | (opt_moviedeblock ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(g_menu, ID_MOVIEDEBAND, MF_BYCOMMAND | (opt_moviedeband ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuRadioItem(g_menu, ID_RENDER + 1, ID_RENDER + 4, ID_RENDER + opt_render, MF_BYCOMMAND);
+    CheckMenuItem(g_menu, ID_TEXSMOOTH, MF_BYCOMMAND | (opt_texsmooth ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuRadioItem(g_menu, ID_RENDERER, ID_RENDERER + 1, ID_RENDERER + opt_renderer, MF_BYCOMMAND);
 #if WIDESCREEN_ENABLED
     CheckMenuRadioItem(g_menu, ID_WIDE, ID_WIDE + 4, ID_WIDE + opt_wide, MF_BYCOMMAND);
     CheckMenuItem(g_menu, ID_MOVIEFILLWIDE, MF_BYCOMMAND | (opt_moviefillwide ? MF_CHECKED : MF_UNCHECKED));
@@ -681,13 +690,20 @@ static HMENU build_menu(void)
     HMENU rend = CreatePopupMenu();
     for (int s = 1; s <= 4; s++) {
         wchar_t t[80];
-        swprintf(t, 80, L"%dx%ls", s, s == 1 ? L"  (original)" : s == 4 ? L"  (default)" : L"");
+        swprintf(t, 80, L"%dx  (%d x %d)%ls", s, 640 * s, 480 * s, s == 1 ? L"" : s == 4 ? L"  (default)" : L"");
         AppendMenuW(rend, MF_STRING, ID_RENDER + s, t);
     }
     AppendMenuW(rend, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(rend, MF_STRING | MF_GRAYED, 0, L"The 360-degree views are drawn at this many times");
-    AppendMenuW(rend, MF_STRING | MF_GRAYED, 0, L"the original resolution, with smooth filtering");
-    AppendMenuW(video, MF_POPUP, (UINT_PTR)rend, L"&Internal Resolution (panoramas)");
+    AppendMenuW(rend, MF_STRING | MF_GRAYED, 0, L"The 3D is drawn at this many times the 640x480 screen");
+    AppendMenuW(rend, MF_STRING | MF_GRAYED, 0, L"(the game itself draws 320x240; Direct3D renderer)");
+    AppendMenuW(video, MF_POPUP, (UINT_PTR)rend, L"&Internal Resolution (3D)");
+    AppendMenuW(video, MF_STRING, ID_TEXSMOOTH, L"Smooth &textures  (off = the game's blocky texels)");
+    HMENU rdr = CreatePopupMenu();
+    AppendMenuW(rdr, MF_STRING, ID_RENDERER + 1, L"Direct3D  (sharp 3D at the internal resolution - default)");
+    AppendMenuW(rdr, MF_STRING, ID_RENDERER + 0, L"Software  (the game's own 320x240 renderer, the original look)");
+    AppendMenuW(rdr, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(rdr, MF_STRING | MF_GRAYED, 0, L"Takes effect the next time the game starts");
+    AppendMenuW(video, MF_POPUP, (UINT_PTR)rdr, L"Re&nderer");
 #if WIDESCREEN_ENABLED
     HMENU widem = CreatePopupMenu();
     AppendMenuW(widem, MF_STRING, ID_WIDE + 1, L"Match the monitor  (default)");
@@ -708,10 +724,6 @@ static HMENU build_menu(void)
     AppendMenuW(video, MF_POPUP, (UINT_PTR)filt, L"Upscale &Filter");
     AppendMenuW(video, MF_STRING, ID_FXAA, L"Anti-aliasing (&FXAA)");
     AppendMenuW(video, MF_POPUP, (UINT_PTR)sharp, L"&Sharpening (contrast adaptive)");
-    AppendMenuW(video, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(video, MF_STRING, ID_MOVIECOLOR, L"&Movies in full colour  (24-bit, off = the game's 16-bit)");
-    AppendMenuW(video, MF_STRING, ID_MOVIEDEBLOCK, L"Movies: smooth compression &blocks");
-    AppendMenuW(video, MF_STRING, ID_MOVIEDEBAND, L"Movies: smooth colour ban&ding");
     for (int k = 1; k <= 3; k++) { wchar_t t[32]; swprintf(t, 32, L"%d x %d", 640 * k, 480 * k); AppendMenuW(winm, MF_STRING, ID_WIN + k, t); }
     AppendMenuW(view, MF_POPUP, (UINT_PTR)winm, L"&Window Size");
     AppendMenuW(view, MF_STRING, ID_FULLSCREEN, L"&Fullscreen\tAlt+Enter");
@@ -757,8 +769,11 @@ static void set_client_size(int w, int h)
 }
 
 static const char *controls_text =
-    "Mouse: the game's own controls (look around, click to act, inventory).\n"
-    "Esc: skip a movie / open the game's menu (save, load, quit).\n\n"
+    "Cursor keys: walk / turn.   Right mouse button (held): look around.\n"
+    "Left click: talk to people, open doors, use things.\n"
+    "C: the hand cursor (pick objects, use the inventory).   Enter: select.\n"
+    "Esc: skip a movie / the game's menu (save, load, options, quit).\n"
+    "The keys can be changed in the game's own Control menu.\n\n"
     "Alt+Enter: fullscreen / window.\n"
     "The menu bar (Video, View, Help) is shown in window mode.";
 static const char *about_text =
@@ -779,7 +794,9 @@ int present_menu_command(int id)
     else if (id == ID_MOVIEFILLWIDE) opt_moviefillwide = !opt_moviefillwide;
     else if (id == ID_MOVIEDEBLOCK) opt_moviedeblock = !opt_moviedeblock;
     else if (id == ID_MOVIEDEBAND) opt_moviedeband = !opt_moviedeband;
-    else if (id > ID_RENDER && id <= ID_RENDER + 4) opt_render = id - ID_RENDER;
+    else if (id > ID_RENDER && id <= ID_RENDER + 4) { opt_render = id - ID_RENDER; void d3d_rescale(void); d3d_rescale(); }
+    else if (id == ID_TEXSMOOTH) opt_texsmooth = !opt_texsmooth;
+    else if (id >= ID_RENDERER && id <= ID_RENDERER + 1) opt_renderer = id - ID_RENDERER;
     else if (id >= ID_SCALE && id <= ID_SCALE + 4) opt_scale = id - ID_SCALE;
     else if (id == ID_SHOWFPS) { opt_showfps = !opt_showfps; if (!opt_showfps) SetWindowTextA(hwnd, GAME_TITLE); }
     else if (id > ID_WIN && id <= ID_WIN + 3) { set_client_size(640 * (id - ID_WIN), 480 * (id - ID_WIN)); return 1; }

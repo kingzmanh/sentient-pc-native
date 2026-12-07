@@ -590,7 +590,12 @@ void api_init(void)
 {
     /* the game's switches: /+ddraw = DirectDraw 640x480, /+d3d = Direct3D,
        none = a small GDI window.  SENT_ARGS replaces them (tests). */
-    const char *args = getenv(ENV("ARGS")) ? getenv(ENV("ARGS")) : "/+ddraw";
+    /* Video > Renderer (sentient.ini [video] Renderer): 1 = Direct3D (d3d.c,
+       N x), 0 = the game's own software renderer through DirectDraw */
+    char ini[700];
+    snprintf(ini, sizeof ini, "%s\\" GAME_SHORT ".ini", rt_exe_dir);
+    int d3d_on = GetPrivateProfileIntA("video", "Renderer", 1, ini) != 0;
+    const char *args = getenv(ENV("ARGS")) ? getenv(ENV("ARGS")) : d3d_on ? "/+d3d" : "/+ddraw";
     char cl[300];
     snprintf(cl, sizeof cl, "\"C:\\SENTIENT\\SENTIENT.EXE\" %s", args);
     str_cmdline = STRINGS_ADDR;

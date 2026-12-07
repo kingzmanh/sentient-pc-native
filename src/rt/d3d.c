@@ -44,6 +44,7 @@ IDirect3DDevice9 *present_device(void);
 extern int opt_render;
 
 static int dbg = -1;
+int dd_crop_w, dd_crop_h;   /* ddraw.c: the shown part of the primary (Sentient's D3D driver: 320x240) */
 #define DBG(...) do { if (dbg) rt_log(__VA_ARGS__); } while (0)
 
 /* ---------------- objects ---------------- */
@@ -166,7 +167,7 @@ static int rt_create(void)
        pixel, its D3D driver draws into the top-left 320x240 of the 640x480
        back buffer): that part is the render target, at 2N x - "4x" of the
        640x480 screen = 8x of the game's own resolution */
-    if (rt_w == 640 && rt_h == 480) { rt_w = 320; rt_h = 240; N *= 2; }
+    if (rt_w == 640 && rt_h == 480) { rt_w = 320; rt_h = 240; N *= 2; dd_crop_w = 320; dd_crop_h = 240; }
     rt_release();
     if (FAILED(IDirect3DDevice9_CreateTexture(dev, rt_w * N, rt_h * N, 1, D3DUSAGE_RENDERTARGET, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, &rt_tex, NULL))) {
         rt_log("d3d: render target %dx%d failed\n", rt_w * N, rt_h * N);
@@ -337,9 +338,11 @@ void d3d_show(u32 back, u32 prim)
     sync_2d();
     resolve();
     u32 bm, pm; int bw, bh, bp, bb, pw, ph, pp, pb;
-    /* like the original: the picture into the middle of the primary */
+    /* the picture into the primary's top-left, where the game's own software
+       frames (movies) go too: that part is what gets shown (dd_crop_w/h) */
     if (dd_surf_info(back, &bm, &bw, &bh, &bp, &bb) && dd_surf_info(prim, &pm, &pw, &ph, &pp, &pb) && bb == pb && pw >= rt_w && ph >= rt_h) {
-        int ox = (pw - rt_w) / 2, oy = (ph - rt_h) / 2;
+        int ox = 0, oy = 0;
+        dd_crop_w = rt_w; dd_crop_h = rt_h;
         for (int y = 0; y < rt_h; y++) memcpy(MEM + pm + (oy + y) * pp + ox * pb / 8, MEM + bm + y * bp, rt_w * bb / 8);
     }
     active = 1;
@@ -361,6 +364,7 @@ void d3d_surface_released(u32 obj)
     int i = obj ? dev_of_surf(obj) : 0;
     if (!i) return;
     select_dev(i);
+    if (rt_w == 320 && rt_h == 240) dd_crop_w = dd_crop_h = 0;
     rt_release(); rt_surf = 0; active = 0;
     devs[i].surf = 0;
     if (main_dev == i) main_dev = 0;
@@ -431,7 +435,8 @@ static void apply_states(void)
     IDirect3DDevice9_SetRenderState(dev, D3DRS_FOGVERTEXMODE, D3DFOG_NONE);
     IDirect3DDevice9_SetRenderState(dev, D3DRS_DITHERENABLE, FALSE);
     IDirect3DDevice9_SetTexture(dev, 0, (IDirect3DBaseTexture9 *)t);
-    int lin = rs[17] >= 2 || rs[18] >= 2;
+    extern int opt_texsmooth;   /* Video > Smooth textures (present.c) */
+    int lin = opt_texsmooth || rs[17] >= 2 || rs[18] >= 2;
     IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_MAGFILTER, lin ? D3DTEXF_LINEAR : D3DTEXF_POINT);
     IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_MINFILTER, lin ? D3DTEXF_LINEAR : D3DTEXF_POINT);
     u32 ad = rs[3] == 3 ? D3DTADDRESS_CLAMP : rs[3] == 2 ? D3DTADDRESS_MIRROR : D3DTADDRESS_WRAP;
@@ -484,6 +489,18 @@ static void flush_tris(void)
         dv[i].x = (verts[i].x + 0.5f) * N - 0.5f;
         dv[i].y = (verts[i].y + 0.5f) * N - 0.5f;
     }
+    if (dbg) {   /* SENT_D3DDEBUG: each new combination of blend states and vertex colours once */
+        static u32 seen[256][4];
+        static int nseen;
+        u32 key[4] = { rs[21], rs[27] | rs[19] << 8 | rs[20] << 16, verts[idx[0]].c, verts[idx[0]].s };
+        int found = 0;
+        for (int k = 0; k < nseen; k++) if (!memcmp(seen[k], key, sizeof key)) { found = 1; break; }
+        if (!found && nseen < 256) {
+            memcpy(seen[nseen++], key, sizeof key);
+            rt_log("d3d draw: mapblend %u blend %u src %u dst %u tex %u colour %08x specular %08x fog %u spec %u alphatest %u\n", rs[21], rs[27], rs[19], rs[20], rs[1],
+                   verts[idx[0]].c, verts[idx[0]].s, rs[28], rs[29], rs[15]);
+        }
+    }
     IDirect3DDevice9_DrawIndexedPrimitiveUP(dev, D3DPT_TRIANGLELIST, minv, maxv - minv + 1, nidx / 3, idx, D3DFMT_INDEX16, dv, sizeof(TLV));
     dirty3d = 1;
     nidx = 0;
@@ -533,8 +550,37 @@ static void execute(EB *e)
                     memcpy(&verts[de + k], MEM + base + voff + (st + k) * 32, 32);
             }
             break;
-        case 1:   /* POINT: count, first */
-        case 2:   /* LINE */
+        case 1:   /* POINT: count, first - a pixel of the original = an N x N square */
+            flush_tris();
+            if (states_dirty) { apply_states(); states_dirty = 0; }
+            for (u32 i = 0; i < cnt; i++, d += sz) {
+                u32 n = RD16(d), f = RD16(d + 2);
+                static TLV q[6 * 1024];
+                int k = 0;
+                for (u32 j = 0; j < n && f + j < MAXV; j++) {
+                    TLV v = verts[f + j];
+                    float x0 = floorf(v.x) * N, y0 = floorf(v.y) * N, x1 = x0 + N, y1 = y0 + N;
+                    TLV c[4] = { v, v, v, v };
+                    c[0].x = x0; c[0].y = y0; c[1].x = x1; c[1].y = y0; c[2].x = x0; c[2].y = y1; c[3].x = x1; c[3].y = y1;
+                    q[k++] = c[0]; q[k++] = c[1]; q[k++] = c[2]; q[k++] = c[2]; q[k++] = c[1]; q[k++] = c[3];
+                    if (k == 6 * 1024) { IDirect3DDevice9_DrawPrimitiveUP(dev, D3DPT_TRIANGLELIST, k / 3, q, sizeof(TLV)); k = 0; }
+                }
+                if (k) IDirect3DDevice9_DrawPrimitiveUP(dev, D3DPT_TRIANGLELIST, k / 3, q, sizeof(TLV));
+                dirty3d = 1;
+            }
+            break;
+        case 2:   /* LINE: v1 v2 */
+            flush_tris();
+            if (states_dirty) { apply_states(); states_dirty = 0; }
+            for (u32 i = 0; i < cnt; i++, d += sz) {
+                u32 a = RD16(d), b = RD16(d + 2);
+                if (a >= MAXV || b >= MAXV) continue;
+                TLV l[2] = { verts[a], verts[b] };
+                for (int k = 0; k < 2; k++) { l[k].x = (l[k].x + 0.5f) * N - 0.5f; l[k].y = (l[k].y + 0.5f) * N - 0.5f; }
+                IDirect3DDevice9_DrawPrimitiveUP(dev, D3DPT_LINELIST, 1, l, sizeof(TLV));
+                dirty3d = 1;
+            }
+            break;
         case 13:  /* SPAN */
             if (!unknown_op_logged[op]++) rt_log("d3d: execute op %u not drawn\n", op);
             break;
@@ -876,6 +922,21 @@ u32 d3d_surface_qi(u32 surf, u32 iid)
         return t->obj;
     }
     return 0;
+}
+
+/* Video > Internal Resolution changed: every render target again at the new
+   size (the next frame draws into it) */
+void d3d_rescale(void)
+{
+    int keep = curdev;
+    for (int i = 1; i < ndev; i++) {
+        if (!devs[i].surf) continue;
+        select_dev(i);
+        sync_2d();
+        resolve();
+        rt_create();
+    }
+    if (keep > 0) select_dev(keep);
 }
 
 /* test switch SENT_HISHOT: the N x picture as a BMP */

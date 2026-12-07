@@ -103,7 +103,14 @@ static void present_now(void)
         else {
             int pano_present(u32 mem, int pitch);
             if (!(primary->w == 640 && primary->h == 480 && pano_present(primary->mem, primary->pitch)))   /* hires_pano.c */
-                present_frame16(MEM + primary->mem, primary->pitch, primary->w, primary->h);
+            {
+                /* under Sentient's Direct3D driver the game's picture is the
+                   top-left 320x240 (d3d.c sets it; its own frames show N x) */
+                extern int dd_crop_w, dd_crop_h;
+                int w = dd_crop_w && dd_crop_w <= primary->w ? dd_crop_w : primary->w;
+                int h = dd_crop_h && dd_crop_h <= primary->h ? dd_crop_h : primary->h;
+                present_frame16(MEM + primary->mem, primary->pitch, w, h);
+            }
         }
     }
     else {
