@@ -1,0 +1,26 @@
+# game data and everything derived from it stays out of the repo
+game/
+gamedata/
+re/*
+!re/sentient/
+re/sentient/*
+!re/sentient/functions.tsv
+shots/
+build/
+*.exe
+*.log
+*_registry.txt
+sentient.ini
+syms.txt
+p.txt
+src/gen/
+installer/*.exe
+graphify-out/
+testroot/
+prof.txt
+__pycache__/
+*.bin
+comparison/
+record_ffmpeg.log
+*.mp4
+aitest/
