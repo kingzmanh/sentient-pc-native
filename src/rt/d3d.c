@@ -561,7 +561,10 @@ static void flush_tris(void)
     {   /* test switch SENT_TRIDUMP=frame,x0,y0,x1,y1: every triangle of that frame touching the box (game pixels) */
         static int on = -1, fr, bx0, by0, bx1, by1;
         if (on < 0) on = getenv("SENT_TRIDUMP") && sscanf(getenv("SENT_TRIDUMP"), "%d,%d,%d,%d,%d", &fr, &bx0, &by0, &bx1, &by1) == 5;
-        if (on && d3d_frames == fr)
+        static int lock_fr = -1;   /* fr >= 10000: the first frame at or after that many ms */
+        extern u32 t0;
+        if (on && fr >= 10000 && lock_fr < 0 && now_ms() - t0 >= (u32)fr) lock_fr = d3d_frames;
+        if (on && (fr >= 10000 ? d3d_frames == lock_fr : d3d_frames == fr))
             for (int k = 0; k + 2 < nidx; k += 3) {
                 TLV *a = &verts[idx[k]], *b = &verts[idx[k + 1]], *c = &verts[idx[k + 2]];
                 int in = 0;

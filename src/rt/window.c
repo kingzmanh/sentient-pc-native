@@ -82,7 +82,7 @@ static int guest_cursor_count = 0;
 static u32 guest_cursor;   /* the game's cursor shape (SetCursor) */
 static void host_set_cursor(HCURSOR c, const char *why);
 static u8 keys[256];
-static u32 t0;
+u32 t0;   /* test clock start (d3d.c SENT_TRIDUMP too) */
 
 /* ---------------- message queue ---------------- */
 typedef struct { u32 hwnd, msg, wp, lp, time, x, y; } GMsg;

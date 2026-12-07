@@ -296,6 +296,32 @@ void N_res_ready(void)
     if (!cpu.r[R_EAX]) res_not_ready++;
 }
 
+/* 4b8c40 (fastcall, ECX = the primitive): the game's 2D clipper for a 3D
+   polygon that pokes out of the view (called from 4b85fb).  It cuts the
+   whole polygon (a 4-corner one as one shape) at the view's edges and draws
+   the piece as a fan of triangles - but the polygon's texture is mapped per
+   triangle (0 1 2) (0 2 3), as on the PlayStation, so a cut 4-corner floor
+   tile mixed the two halves' mappings and its texture bent near the screen
+   corners (the user's "stretching" at the bottom corners).  While it runs,
+   its rectangle (a copy of the view's, refreshed for every polygon) is two
+   view sizes larger on every side: polygons near the screen are no longer
+   cut, keep their own triangles, and the GPU trims them at the picture's
+   edge; only huge ones are still cut, far outside the picture. */
+void N_clip_poly(void)
+{
+    u32 th = cpu.r[R_ECX];
+    u32 R = RD32(RD32(th - 0x70) + 0x18) + th;
+    s16 w = (s16)RD16(R - 0x54), h = (s16)RD16(R - 0x52), x = (s16)RD16(R - 0x50), y = (s16)RD16(R - 0x4e);
+    static int off = -1;
+    if (off < 0) off = getenv("SENT_GAMECLIP") != NULL;   /* test switch: the game's own cut */
+    if (!off && w > 0 && h > 0 && w <= 2000 && h <= 2000) {
+        WR16(R - 0x54, (u16)(5 * w)); WR16(R - 0x52, (u16)(5 * h));
+        WR16(R - 0x50, (u16)(x - 2 * w)); WR16(R - 0x4e, (u16)(y - 2 * h));
+    }
+    rt_wrap_orig("N_clip_poly", NULL)();
+    WR16(R - 0x54, (u16)w); WR16(R - 0x52, (u16)h); WR16(R - 0x50, (u16)x); WR16(R - 0x4e, (u16)y);
+}
+
 /* 4b8290 (thiscall: dest TLVs, dest instructions, first index) writes the 3D
    scene's triangles: x, y, draw order as z, rhw 0, and the PlayStation-style
    colour bytes of the primitive as the diffuse colour - 0x80 = normal
