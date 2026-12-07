@@ -209,10 +209,69 @@ static void drag_poll(u32 t)
     }
 }
 
+/* test switch SENT_REPLAY=<recorder gfx log>: the keys, pointer moves and
+   buttons of a played session, sent to the host window at the same times
+   (window positions scaled from that session's window to this one) */
+typedef struct { u32 at; u16 m; u16 vk; int x, y, gx, gy, look; } RpEv;
+static RpEv *rp;
+static int nrp, rp_next, rp_w = 2560, rp_h = 1440;
+static void replay_init(void)
+{
+    const char *fn = getenv(ENV("REPLAY"));
+    FILE *f = fn ? fopen(fn, "rb") : NULL;
+    if (!f) return;
+    char ln[600];
+    int cap = 0;
+    while (fgets(ln, sizeof ln, f)) {
+        u32 ms; int x, y, w, h; unsigned vk;
+        char *p;
+        if (sscanf(ln, "%u", &ms) != 1) continue;
+        RpEv e = { ms, 0, 0, 0, 0, -1, -1, 0 };
+        if ((p = strstr(ln, " in window ")) && sscanf(p, " in window %dx%d", &w, &h) == 2 && strstr(ln, "frame shown")) { rp_w = w; rp_h = h; continue; }
+        if ((p = strstr(ln, "key down ")) && sscanf(p, "key down %x", &vk) == 1) { e.m = WM_KEYDOWN; e.vk = (u16)vk; }
+        else if ((p = strstr(ln, "key up ")) && sscanf(p, "key up %x", &vk) == 1) { e.m = WM_KEYUP; e.vk = (u16)vk; }
+        else if ((p = strstr(ln, "mouse at window ")) && sscanf(p, "mouse at window %d,%d", &x, &y) == 2) { e.m = WM_MOUSEMOVE; e.x = x; e.y = y; }
+        else if ((p = strstr(ln, "mouse left down at window ")) && sscanf(p, "mouse left down at window %d,%d", &x, &y) == 2) { e.m = WM_LBUTTONDOWN; e.x = x; e.y = y; }
+        else if ((p = strstr(ln, "mouse left up at window ")) && sscanf(p, "mouse left up at window %d,%d", &x, &y) == 2) { e.m = WM_LBUTTONUP; e.x = x; e.y = y; }
+        else if ((p = strstr(ln, "mouse right down at window ")) && sscanf(p, "mouse right down at window %d,%d", &x, &y) == 2) { e.m = WM_RBUTTONDOWN; e.x = x; e.y = y; }
+        else if ((p = strstr(ln, "mouse right up at window ")) && sscanf(p, "mouse right up at window %d,%d", &x, &y) == 2) { e.m = WM_RBUTTONUP; e.x = x; e.y = y; }
+        else continue;
+        if ((p = strstr(ln, "-> game "))) sscanf(p, "-> game %d,%d", &e.gx, &e.gy);
+        e.look = strstr(ln, "[look]") != NULL;
+        if (nrp == cap) { cap = cap ? cap * 2 : 4096; rp = realloc(rp, cap * sizeof *rp); }
+        rp[nrp++] = e;
+    }
+    fclose(f);
+    rt_log("replay: %d events from %s (window %dx%d)\n", nrp, fn, rp_w, rp_h);
+}
+static void replay_poll(u32 t)
+{
+    while (rp_next < nrp && t >= rp[rp_next].at) {
+        RpEv *e = &rp[rp_next++];
+        if (e->m == WM_KEYDOWN || e->m == WM_KEYUP) {
+            LPARAM lp = (LPARAM)(MapVirtualKeyA(e->vk, 0) << 16 | 1);
+            if (e->m == WM_KEYUP) lp |= (LPARAM)0xc0000000u;
+            host_proc(hwnd, e->m, e->vk, lp);
+            continue;
+        }
+        WPARAM wp = e->m == WM_LBUTTONDOWN ? MK_LBUTTON : e->m == WM_RBUTTONDOWN ? MK_RBUTTON : 0;
+        if (!e->look && e->gx >= 0) { host_mouse(e->m, wp, e->gx, e->gy); continue; }   /* at the same game spot */
+        if (e->look && look_on && e->gx >= 0) {   /* mouse look: the same game pointer as in that session */
+            host_proc(hwnd, e->m, wp, MAKELPARAM(look_px + e->gx - look_gx, look_py + e->gy - look_gy));
+            continue;
+        }
+        RECT r;
+        GetClientRect(hwnd, &r);
+        int x = e->x * r.right / rp_w, y = e->y * r.bottom / rp_h;
+        host_proc(hwnd, e->m, wp, MAKELPARAM(x, y));
+    }
+}
+
 static void script_poll(void)
 {
     u32 t = now_ms() - t0;
     drag_poll(t);
+    replay_poll(t);
     while (have_frame && shot_next < nshots && t >= shots[shot_next]) { save_shot(shots[shot_next]); shot_next++; }
     for (int i = 0; i < nev; i++) {
         Ev *e = &evs[i];
@@ -557,6 +616,7 @@ void win_create(u32 wndproc, const char *title)
     hidden = getenv(ENV("HIDDEN")) != NULL;
     t0 = now_ms();
     script_init();
+    replay_init();
     settings_load();
     WNDCLASSA wc = { 0 };
     wc.style = CS_HREDRAW | CS_VREDRAW;

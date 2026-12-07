@@ -439,7 +439,12 @@ static void apply_states(void)
     IDirect3DDevice9_SetFVF(dev, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | D3DFVF_TEX1);
     IDirect3DDevice9_SetRenderState(dev, D3DRS_LIGHTING, FALSE);
     IDirect3DDevice9_SetRenderState(dev, D3DRS_ZENABLE, rs[7] ? D3DZB_TRUE : D3DZB_FALSE);
-    IDirect3DDevice9_SetRenderState(dev, D3DRS_ZWRITEENABLE, rs[14] ? TRUE : FALSE);
+    /* see-through untextured shapes (the red alarm pulse over the whole picture,
+       panel backgrounds) do not write depth: the pulse is drawn at z 0.100
+       just before the 2D screens (the medical scanner at z ~0.16), which
+       then failed the depth test every other half second - in the game's own
+       software picture these tints never hide anything */
+    IDirect3DDevice9_SetRenderState(dev, D3DRS_ZWRITEENABLE, rs[14] && !(rs[27] && !rs[1]) ? TRUE : FALSE);
     IDirect3DDevice9_SetRenderState(dev, D3DRS_ZFUNC, rs[23] >= 1 && rs[23] <= 8 ? rs[23] : D3DCMP_LESSEQUAL);
     IDirect3DDevice9_SetRenderState(dev, D3DRS_SHADEMODE, rs[9] == 1 ? D3DSHADE_FLAT : D3DSHADE_GOURAUD);
     IDirect3DDevice9_SetRenderState(dev, D3DRS_CULLMODE, rs[22] >= 1 && rs[22] <= 3 ? rs[22] : D3DCULL_NONE);
@@ -530,8 +535,8 @@ static void flush_tris(void)
         u32 cur[6] = { verts[idx[0]].c, verts[idx[nidx - 1]].c, rs[19], rs[20], rs[21], (u32)nidx };
         if (memcmp(cur, last, sizeof cur)) {
             memcpy(last, cur, sizeof cur);
-            rec_gfx("D3D see-through untextured %d triangles: colour %08x..%08x (alpha %u..%u) blend src %u dst %u mapblend %u stipple %u at %.0f,%.0f-%.0f,%.0f", nidx / 3,
-                    cur[0], cur[1], cur[0] >> 24, cur[1] >> 24, rs[19], rs[20], rs[21], rs[33], verts[minv].x, verts[minv].y, verts[maxv].x, verts[maxv].y);
+            rec_gfx("D3D see-through untextured %d triangles: colour %08x..%08x (alpha %u..%u) blend src %u dst %u mapblend %u stipple %u at %.0f,%.0f-%.0f,%.0f z %.3f zenable %u zwrite %u zfunc %u", nidx / 3,
+                    cur[0], cur[1], cur[0] >> 24, cur[1] >> 24, rs[19], rs[20], rs[21], rs[33], verts[minv].x, verts[minv].y, verts[maxv].x, verts[maxv].y, verts[minv].z, rs[7], rs[14], rs[23]);
         }
     }
     if (!rs[27] && !rs[1] && nidx <= 6) {   /* recorder: small solid untextured shapes (the one-frame white box) */
