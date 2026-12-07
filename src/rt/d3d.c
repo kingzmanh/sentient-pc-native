@@ -616,6 +616,15 @@ static void execute(EB *e)
                 rc_lines++;
                 if (a >= MAXV || b >= MAXV) continue;
                 TLV l[2] = { verts[a], verts[b] };
+                {   /* the user asked to hide it: the small green square (4 lines, colour
+                       00a000, about 12 x 12) the game draws in use mode (C) */
+                    float lx = l[1].x - l[0].x, ly = l[1].y - l[0].y;
+                    if ((l[0].c & 0xffffff) == 0x00a000 && (l[1].c & 0xffffff) == 0x00a000 && lx * lx + ly * ly <= 32.f * 32.f) {
+                        static int said;
+                        if (!said++) rec_gfx("D3D green use-mode box hidden (its lines are not drawn from now on)");
+                        continue;
+                    }
+                }
                 {   /* recorder: where each line is (only when the set changes) */
                     static float last[64][4];
                     static u32 lastc[64];
