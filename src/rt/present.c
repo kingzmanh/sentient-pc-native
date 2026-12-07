@@ -598,7 +598,7 @@ void settings_load(void)
     opt_filter = ini_int("video", "Filter", 1, 0, 5);   /* plain bilinear: no enhancement by default (user) */
     opt_sharpen = ini_int("video", "Sharpen", 3, 0, 3);
     opt_fxaa = 0;   /* FXAA and Resolution are no longer in the menu (the user: too many options) */
-    opt_aspect = ini_int("video", "Aspect", 0, 0, 2);
+    opt_aspect = 0;   /* Aspect Ratio left the menu: Widescreen covers the shape (the user: too many options) */
     opt_showfps = ini_int("video", "ShowFPS", 0, 0, 1);
     opt_scale = 0;
     opt_moviecolor = ini_int("video", "MovieColor", 1, 0, 1);
@@ -642,7 +642,6 @@ static void settings_save(void)
     put("Fullscreen", opt_fullscreen);
     put("Filter", opt_filter);
     put("Sharpen", opt_sharpen);
-    put("Aspect", opt_aspect);
     put("ShowFPS", opt_showfps);
     put("MovieColor", opt_moviecolor);
     put("MovieDeblock", opt_moviedeblock);
@@ -736,7 +735,6 @@ static HMENU build_menu(void)
     AppendMenuW(widem, MF_STRING, ID_WIDE + 0, L"Off  (original 4:3)");
     AppendMenuW(video, MF_POPUP, (UINT_PTR)widem, L"&Widescreen");
 #endif
-    AppendMenuW(video, MF_POPUP, (UINT_PTR)asp, L"&Aspect Ratio");
     AppendMenuW(video, MF_POPUP, (UINT_PTR)filt, L"Upscale &Filter");
     AppendMenuW(video, MF_POPUP, (UINT_PTR)sharp, L"&Sharpening (contrast adaptive)");
     for (int k = 1; k <= 3; k++) { wchar_t t[32]; swprintf(t, 32, L"%d x %d", 640 * k, 480 * k); AppendMenuW(winm, MF_STRING, ID_WIN + k, t); }
