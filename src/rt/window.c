@@ -28,6 +28,9 @@ void di_key(int dik, int down);
 u8 dik_state[256];
 u32 win_input_count;   /* key presses and clicks (game_tweaks.c) */
 static int last_gx = -1, last_gy = -1;
+/* C (use mode): the game puts its hand at the view centre and moves it only
+   on the next mouse message - tell it again where the pointer really is */
+static int pointer_resend;
 
 /* DirectInput mouse: motion in guest pixels between host mouse messages */
 void di_mouse_to(int x, int y);
@@ -141,6 +144,7 @@ static void script_init(void)
 static void key_event(u32 vk, int down)
 {
     if (vk == VK_F11) { if (down) rec_mark(); return; }   /* recorder mark (test keys too) */
+    if (vk == 'C' && down) pointer_resend = 6;
     WPARAM w = vk;
     LPARAM l = down ? 1 : (LPARAM)0xc0000001u;
     wasd_map(&w, &l, down);
@@ -327,6 +331,15 @@ static void frame_done(void)
     have_frame = 1;
     rec_frame++;
     frames++;
+    if (pointer_resend > 0) {
+        pointer_resend--;
+        if ((pointer_resend == 4 || pointer_resend == 0) && last_gx >= 0 && !look_on) {
+            /* a move to the same place is ignored: one pixel aside, then back */
+            int nx = pointer_resend ? (last_gx > 0 ? last_gx - 1 : last_gx + 1) : last_gx;
+            rec_gfx("pointer told again: game %d,%d (after C)", nx, last_gy);
+            wm_mouse(WM_MOUSEMOVE, 0, nx, last_gy);
+        }
+    }
     u32 t = now_ms() - t0;
     while (shot_next < nshots && t >= shots[shot_next]) { save_shot(shots[shot_next]); shot_next++; }
     static int recording = -1;   /* RECORD test runs present while hidden (present.c records the picture) */
@@ -502,6 +515,7 @@ static LRESULT CALLBACK host_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_KEYDOWN:
         if (wp == VK_F11) { if (!(lp & 0x40000000)) rec_mark(); return 0; }   /* recorder mark */
         if (!(lp & 0x40000000)) { WPARAM w0 = wp; LPARAM l0 = lp; wasd_map(&w0, &l0, 1); rec_gfx("key down %02x%s", (u32)wp, w0 != wp ? " (as arrow)" : ""); if (w0 != wp) wasd_map(&w0, &l0, 0); }
+        if (wp == 'C' && !(lp & 0x40000000)) pointer_resend = 6;
         win_input_count++; wasd_map(&wp, &lp, 1); keys[wp & 0xff] = 0x80; dik_event(lp, 1); wm_key(WM_KEYDOWN, (u32)wp, (u32)lp); return 0;
     case WM_KEYUP: if (wp == VK_F11) return 0; rec_gfx("key up %02x", (u32)wp); wasd_map(&wp, &lp, 0); keys[wp & 0xff] = 0; dik_event(lp, 0); wm_key(WM_KEYUP, (u32)wp, (u32)lp); return 0;
     case WM_MOUSEWHEEL: di_mouse_wheel((short)HIWORD(wp)); return 0;

@@ -501,6 +501,7 @@ static void apply_states(void)
 
 static int states_dirty = 1;
 static int rc_tris, rc_points, rc_lines, rc_states, rc_tex[8], rc_ntex, rc_blend;   /* recorder: this Execute */
+static u32 exec_ra;   /* recorder: who called Execute */
 static void flush_tris(void)
 {
     if (!nidx) return;
@@ -514,6 +515,15 @@ static void flush_tris(void)
         dv[i] = verts[i];
         dv[i].x = (verts[i].x + 0.5f) * N - 0.5f;
         dv[i].y = (verts[i].y + 0.5f) * N - 0.5f;
+    }
+    if (rs[27] && !rs[1]) {   /* recorder: untextured see-through shapes (overlays) - colours + blend modes when they change */
+        static u32 last[6];
+        u32 cur[6] = { verts[idx[0]].c, verts[idx[nidx - 1]].c, rs[19], rs[20], rs[21], (u32)nidx };
+        if (memcmp(cur, last, sizeof cur)) {
+            memcpy(last, cur, sizeof cur);
+            rec_gfx("D3D see-through untextured %d triangles: colour %08x..%08x (alpha %u..%u) blend src %u dst %u mapblend %u stipple %u at %.0f,%.0f-%.0f,%.0f", nidx / 3,
+                    cur[0], cur[1], cur[0] >> 24, cur[1] >> 24, rs[19], rs[20], rs[21], rs[33], verts[minv].x, verts[minv].y, verts[maxv].x, verts[maxv].y);
+        }
     }
     if (dbg) {   /* SENT_D3DDEBUG: each new combination of blend states and vertex colours once */
         static u32 seen[256][4];
@@ -606,8 +616,30 @@ static void execute(EB *e)
                 rc_lines++;
                 if (a >= MAXV || b >= MAXV) continue;
                 TLV l[2] = { verts[a], verts[b] };
-                for (int k = 0; k < 2; k++) { l[k].x = (l[k].x + 0.5f) * N - 0.5f; l[k].y = (l[k].y + 0.5f) * N - 0.5f; }
-                IDirect3DDevice9_DrawPrimitiveUP(dev, D3DPT_LINELIST, 1, l, sizeof(TLV));
+                {   /* recorder: where each line is (only when the set changes) */
+                    static float last[64][4];
+                    static u32 lastc[64];
+                    int li = rc_lines - 1;
+                    if (li < 64 && (last[li][0] != l[0].x || last[li][1] != l[0].y || last[li][2] != l[1].x || last[li][3] != l[1].y || lastc[li] != l[0].c)) {
+                        last[li][0] = l[0].x; last[li][1] = l[0].y; last[li][2] = l[1].x; last[li][3] = l[1].y; lastc[li] = l[0].c;
+                        rec_gfx("D3D line %d: %.1f,%.1f -> %.1f,%.1f colour %08x/%08x (Execute from %08x)", li, l[0].x, l[0].y, l[1].x, l[1].y, l[0].c, l[1].c, exec_ra);
+                    }
+                }
+                /* one game pixel wide, as at 320x240: a quad N render pixels thick
+                   (a plain line would be 1/N as thick as in the original) */
+                for (int k = 0; k < 2; k++) { l[k].x = (l[k].x + 0.5f) * N; l[k].y = (l[k].y + 0.5f) * N; }
+                float dx = l[1].x - l[0].x, dy = l[1].y - l[0].y, len = sqrtf(dx * dx + dy * dy);
+                if (len < 0.001f) { dx = 1; dy = 0; len = 1; }
+                float ux = dx / len * N * 0.5f, uy = dy / len * N * 0.5f;   /* half a game pixel along, and across: (-uy, ux) */
+                TLV q[4] = { l[0], l[0], l[1], l[1] };
+                q[0].x = l[0].x - ux - uy; q[0].y = l[0].y - uy + ux;
+                q[1].x = l[0].x - ux + uy; q[1].y = l[0].y - uy - ux;
+                q[2].x = l[1].x + ux - uy; q[2].y = l[1].y + uy + ux;
+                q[3].x = l[1].x + ux + uy; q[3].y = l[1].y + uy - ux;
+                for (int k = 0; k < 4; k++) { q[k].x -= 0.5f; q[k].y -= 0.5f; }
+                IDirect3DDevice9_SetRenderState(dev, D3DRS_CULLMODE, D3DCULL_NONE);   /* either winding */
+                IDirect3DDevice9_DrawPrimitiveUP(dev, D3DPT_TRIANGLESTRIP, 2, q, sizeof(TLV));
+                states_dirty = 1;
                 dirty3d = 1; drew = 1;
             }
             break;
@@ -865,6 +897,7 @@ static void dv_Execute(void)
     select_dev(idx_of(ARG(0)));
     static int n;
     if (dbg && n++ < 20) rt_log("d3d: Execute device %d eb %d (%u vertices, %u instruction bytes)\n", curdev, i, i > 0 && i < NEB ? ebs[i].ed[2] : 0, i > 0 && i < NEB ? ebs[i].ed[4] : 0);
+    exec_ra = RD32(cpu.r[R_ESP]);
     if (i > 0 && i < NEB) execute(&ebs[i]);
     RET(D3D_OK, 4);
 }

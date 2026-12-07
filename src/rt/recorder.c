@@ -13,7 +13,8 @@
  * Each line: milliseconds since start, local clock time (for the video),
  * frame number, event.  F11 writes a numbered MARK line into both logs.
  * On unless sentient.ini [debug] Recorder=0; SENT_REC=0 / 1 overrides.  The
- * previous run's logs are kept as *_prev.txt. */
+ * last three runs' logs are kept as *_prev.txt, *_prev2.txt, *_prev3.txt;
+ * hidden test runs write sentient_rec_test_*.txt instead. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>
@@ -31,11 +32,19 @@ static long long bytes_g, bytes_s;
 
 static void open_one(FILE **f, const char *name)
 {
-    char p[700], prev[720];
-    snprintf(p, sizeof p, "%s\\" GAME_SHORT "_rec_%s.txt", rt_exe_dir, name);
-    snprintf(prev, sizeof prev, "%s\\" GAME_SHORT "_rec_%s_prev.txt", rt_exe_dir, name);
-    DeleteFileA(prev);
-    MoveFileA(p, prev);
+    /* hidden test runs (SENT_HIDDEN) write their own *_test_* logs, so they
+       never push a played session's logs out; played sessions keep the
+       last three before this one (_prev, _prev2, _prev3) */
+    const char *tag = getenv(ENV("HIDDEN")) ? "test_" : "";
+    char p[700], a[720], b[720];
+    snprintf(p, sizeof p, "%s\\" GAME_SHORT "_rec_%s%s.txt", rt_exe_dir, tag, name);
+    for (int k = 3; k >= 1; k--) {
+        snprintf(a, sizeof a, "%s\\" GAME_SHORT "_rec_%s%s_prev%s.txt", rt_exe_dir, tag, name, k == 3 ? "3" : k == 2 ? "2" : "");
+        if (k == 3) DeleteFileA(a);
+        if (k > 1) snprintf(b, sizeof b, "%s\\" GAME_SHORT "_rec_%s%s_prev%s.txt", rt_exe_dir, tag, name, k == 3 ? "2" : "");
+        else snprintf(b, sizeof b, "%s", p);
+        MoveFileA(b, a);
+    }
     *f = fopen(p, "wb");
     if (*f) setvbuf(*f, NULL, _IOFBF, 1 << 20);
 }
