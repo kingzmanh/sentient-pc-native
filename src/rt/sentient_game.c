@@ -78,6 +78,9 @@ void N_voice_scan(void)
     rt_wrap_orig("N_voice_scan", NULL)();
 }
 
+/* channel -> the sound (bank << 16 | sample) last started on it */
+static u32 chan_owner[9];
+
 /* DEBUG (SENT_VOICEDEBUG): 49d250 = play a sound request (arg: +0x1c id =
    bank << 16 | sample). */
 void N_snd_play(void)
@@ -89,6 +92,10 @@ void N_snd_play(void)
     }
     u32 id = RD32(req + 0x1c), ra = RD32(cpu.r[R_ESP]);
     rt_wrap_orig("N_snd_play", NULL)();
+    {   /* the channel (1..8) this sound now owns - see N_script_levels */
+        int ch = (int)(s16)cpu.r[R_EAX];
+        if (ch >= 1 && ch <= 8) chan_owner[ch] = id;
+    }
     /* recorder: the game asks for a sound (bank << 16 | sample), the voice it got (-1 = none free) */
     rec_snd("GAME plays sound %02x:%04x (bank %u sample %u) priority %08x mode %u -> voice %d (from %08x)", id >> 16, id & 0xffff, (id >> 16) & 0xff, id & 0xffff,
             RD32(req), RD32(req + 4), (int)(s16)cpu.r[R_EAX], ra);
@@ -169,4 +176,68 @@ void N_snd_levels(void)
     rec_snd("GAME levels sound %08x voice %d: left %u right %u (%.0f%% / %.0f%%) -> volume %d pan %d", self, (int)v, l, r, l * 100.0 / 65535, r * 100.0 / 65535,
             (int)(((int)mx * 5 - 0x4fffb) * 800) / 0xffff, (int)(((int)l - (int)r) * 4000) / 0xffff);
     rt_wrap_orig("N_snd_levels", NULL)();
+}
+
+/* recorder: 49c210 = sound manager method +0x20, set one channel's left /
+   right levels (the per-frame 3D sound update); who calls it, for which channel */
+void N_chan_levels(void)
+{
+    u32 ch = RD32(cpu.r[R_ESP] + 4), l = RD32(cpu.r[R_ESP] + 8) & 0xffff, r = RD32(cpu.r[R_ESP] + 12) & 0xffff;
+    u32 ra = RD32(cpu.r[R_ESP]), sm = cpu.r[R_ECX];
+    u32 c = sm + 0x184 + ch * 0x18;
+    rec_snd("GAME channel %u levels %u/%u (channel %04x %04x busy %u, from %08x, caller's caller %08x)", ch, l, r, RD16(c), RD16(c + 2), RD32(c + 0x10), ra,
+            RD32(cpu.r[R_EBP] + 4));
+    rt_wrap_orig("N_chan_levels", NULL)();
+}
+
+/* recorder: 465340 = script "set the levels of my sound" (bank, sample, channel, l, r) */
+void N_script_levels(void)
+{
+    u32 a1 = RD32(cpu.r[R_ESP] + 4), a2 = RD32(cpu.r[R_ESP] + 8), ch = RD32(cpu.r[R_ESP] + 12);
+    u32 sm = RD32(0x52b17cu);
+    u32 smo = sm ? RD32(sm + 8) + RD32(sm + 0xc) : 0;
+    u32 c = smo ? smo + 0x184 + ch * 0x18 : 0;
+    /* Game bug: a script keeps the channel number of a positional sound and
+       goes on setting that channel's 3D levels after the sound has ended -
+       when another sound (the docking bay alarm) gets the channel, it is
+       turned down to the old sound's distance (-37 dB).  The game's own
+       "still playing?" check (465300) always says yes.  An update is only
+       passed on while the channel still holds the script's sound. */
+    u32 want = ((a1 >> 16) & 0xff) << 16 | ((a2 + 1) & 0xffff);
+    if (ch >= 1 && ch <= 8 && chan_owner[ch] && chan_owner[ch] != want) {
+        static u32 last_ch, last_owner, last_want;
+        if (last_ch != ch || last_owner != chan_owner[ch] || last_want != want) {   /* once per case */
+            last_ch = ch; last_owner = chan_owner[ch]; last_want = want;
+            rec_snd("GAME script levels for sound %02x:%04x on channel %u DROPPED: the channel now plays %02x:%04x", want >> 16, want & 0xffff, ch,
+                    chan_owner[ch] >> 16, chan_owner[ch] & 0xffff);
+        }
+        cpu.r[R_EAX] = 1;
+        RET(1, 0);   /* cdecl: the caller pops the arguments */
+    }
+    (void)c;
+    rt_wrap_orig("N_script_levels", NULL)();
+}
+
+/* recorder: 47e940 = the D3D driver takes a primitive (+0x18 type: 1 = line);
+   for lines, the primitive's class and who made it (code addresses on the stack) */
+void N_prim_add(void)
+{
+    u32 p = RD32(cpu.r[R_ESP] + 4);
+    if (RD32(p + 0x18) == 1) {
+        static u32 seen[16]; static int ns;
+        u32 vt = RD32(p);
+        int k = 0;
+        while (k < ns && seen[k] != vt) k++;
+        if (k == ns && ns < 16) {
+            seen[ns++] = vt;
+            char st[400]; int o = 0, n = 0;
+            st[0] = 0;
+            for (u32 sp = cpu.r[R_ESP]; sp < cpu.r[R_ESP] + 0x600 && n < 16; sp += 4) {
+                u32 v = RD32(sp);
+                if (v >= 0x401000u && v < 0x4e0000u) { o += snprintf(st + o, sizeof st - o, " %08x", v); n++; }
+            }
+            rec_gfx("D3D line primitive class %08x object %08x, stack:%s", vt, p, st);
+        }
+    }
+    rt_wrap_orig("N_prim_add", NULL)();
 }

@@ -8,3 +8,7 @@
 40105f N_view_event wrap
 # recorder: the game's sound levels (src/rt/sentient_game.c)
 49dec0 N_snd_levels wrap
+# recorder: per-channel sound levels (src/rt/sentient_game.c)
+49c210 N_chan_levels wrap
+465340 N_script_levels wrap
+47e940 N_prim_add wrap

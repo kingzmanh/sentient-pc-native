@@ -501,7 +501,7 @@ static void apply_states(void)
 
 static int states_dirty = 1;
 static int rc_tris, rc_points, rc_lines, rc_states, rc_tex[8], rc_ntex, rc_blend;   /* recorder: this Execute */
-static u32 exec_ra;   /* recorder: who called Execute */
+static u32 exec_ra, exec_sp;   /* recorder: who called Execute */
 static void flush_tris(void)
 {
     if (!nidx) return;
@@ -623,6 +623,15 @@ static void execute(EB *e)
                     if (li < 64 && (last[li][0] != l[0].x || last[li][1] != l[0].y || last[li][2] != l[1].x || last[li][3] != l[1].y || lastc[li] != l[0].c)) {
                         last[li][0] = l[0].x; last[li][1] = l[0].y; last[li][2] = l[1].x; last[li][3] = l[1].y; lastc[li] = l[0].c;
                         rec_gfx("D3D line %d: %.1f,%.1f -> %.1f,%.1f colour %08x/%08x (Execute from %08x)", li, l[0].x, l[0].y, l[1].x, l[1].y, l[0].c, l[1].c, exec_ra);
+                        if (li == 0) {   /* who drew it: code addresses on the guest stack */
+                            char st[400]; int k = 0, n = 0;
+                            st[0] = 0;
+                            for (u32 sp = exec_sp; sp < exec_sp + 0x400 && n < 14; sp += 4) {
+                                u32 v = RD32(sp);
+                                if (v >= 0x401000u && v < 0x4e0000u) { k += snprintf(st + k, sizeof st - k, " %08x", v); n++; }
+                            }
+                            rec_gfx("D3D line stack:%s", st);
+                        }
                     }
                 }
                 /* one game pixel wide, as at 320x240: a quad N render pixels thick
@@ -897,7 +906,7 @@ static void dv_Execute(void)
     select_dev(idx_of(ARG(0)));
     static int n;
     if (dbg && n++ < 20) rt_log("d3d: Execute device %d eb %d (%u vertices, %u instruction bytes)\n", curdev, i, i > 0 && i < NEB ? ebs[i].ed[2] : 0, i > 0 && i < NEB ? ebs[i].ed[4] : 0);
-    exec_ra = RD32(cpu.r[R_ESP]);
+    exec_ra = RD32(cpu.r[R_ESP]); exec_sp = cpu.r[R_ESP];
     if (i > 0 && i < NEB) execute(&ebs[i]);
     RET(D3D_OK, 4);
 }
