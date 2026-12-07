@@ -119,6 +119,7 @@ static void script_init(void)
         c += used;
         int kind = 1;
         if (c[0] == ',' && c[1] == 'r') { kind = 2; c += 2; }   /* "x,y,ms,r": right button */
+        else if (c[0] == ',' && c[1] == 'h') { kind = 3; c += 2; }   /* "x,y,ms,h": left button through the host window (map_mouse) */
         evs[nev++] = (Ev){ ms, kind, x, y, 150, 0 };
         if (*c == ';') c++;
     }
@@ -149,6 +150,19 @@ static void key_event(u32 vk, int down)
 
 static void save_shot(u32 t);
 static int have_frame;
+/* test clicks ",h": a game 640x480 position as a host client position, sent
+   to the host window like a real mouse (through map_mouse) */
+static LRESULT CALLBACK host_proc(HWND h, UINT m, WPARAM wp, LPARAM lp);
+static void dest_rect(int cw, int ch, int *x, int *y, int *w, int *h);
+static void host_mouse(UINT m, WPARAM wp, int gx, int gy)
+{
+    RECT r;
+    GetClientRect(hwnd, &r);
+    int x, y, w, h;
+    dest_rect(r.right, r.bottom, &x, &y, &w, &h);
+    int cx = x + gx * w / 640, cy = y + gy * h / 480;
+    host_proc(hwnd, m, wp, MAKELPARAM(cx, cy));
+}
 static void script_poll(void)
 {
     u32 t = now_ms() - t0;
@@ -159,6 +173,7 @@ static void script_poll(void)
         if (!e->done && t >= e->at) {
             e->done = 1;
             if (e->kind == 0) key_event(e->a, 1);
+            else if (e->kind == 3) host_mouse(WM_MOUSEMOVE, 0, e->a, e->b);
             else {   /* a click: move there, press 300 ms later, release after the hold */
                 di_motion(e->a | (e->b << 16));
                 wm_mouse(WM_MOUSEMOVE, 0, e->a, e->b);
@@ -166,6 +181,7 @@ static void script_poll(void)
         } else if (e->done == 1 && e->kind != 0 && t >= e->at + 300) {
             int r = e->kind == 2;
             e->done = 3;
+            if (e->kind == 3) { host_mouse(WM_LBUTTONDOWN, MK_LBUTTON, e->a, e->b); continue; }
             keys[r ? VK_RBUTTON : VK_LBUTTON] = 0x80;
             win_input_count++;
             di_mouse_button(r, 1);
@@ -173,6 +189,7 @@ static void script_poll(void)
         } else if ((e->done == 1 && e->kind == 0 && t >= e->at + e->hold) || (e->done == 3 && t >= e->at + 300 + e->hold)) {
             e->done = 2;
             if (e->kind == 0) key_event(e->a, 0);
+            else if (e->kind == 3) host_mouse(WM_LBUTTONUP, 0, e->a, e->b);
             else {
                 int r = e->kind == 2;
                 keys[r ? VK_RBUTTON : VK_LBUTTON] = 0; di_mouse_button(r, 0); wm_mouse(r ? WM_RBUTTONUP : WM_LBUTTONUP, 0, e->a, e->b);
@@ -343,8 +360,12 @@ static int map_mouse(LPARAM lp, u32 *out)
     int x, y, w, h;
     dest_rect(r.right, r.bottom, &x, &y, &w, &h);
     int mx = (short)LOWORD(lp), my = (short)HIWORD(lp);
-    /* a widescreen frame: the game's 640 columns are the middle of fw */
-    int fwid = fw > 0 ? fw : 640;
+    /* the game's mouse is always in its 640x480 screen (SetCursorPos maps
+       back the same way), whatever size the shown frame has - Sentient's
+       Direct3D frames are 320x240: x scaled by 320 put every SetCursorPos at
+       half the x (the pointer jumped left on each click).  A widescreen frame:
+       the game's 640 columns are the middle of fw */
+    int fwid = frame_ext && fw > 0 ? fw : 640;
     int gx = w ? (mx - x) * fwid / w - frame_ext : 0, gy = h ? (my - y) * 480 / h : 0;
     if (gx < 0) gx = 0;
     if (gx > 639) gx = 639;

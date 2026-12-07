@@ -85,6 +85,7 @@ static IDirect3DSurface9 *rt_s, *zb_s, *small_s, *sys_s;
 static u16 *snap;                     /* rt_w x rt_h */
 static int dirty3d;                   /* rt_tex has 3D the guest memory does not */
 static int active;                    /* the presenter shows rt_tex (d3d_frame_tex) */
+static int drew;                      /* something was drawn (not only cleared) since the last shown frame */
 static u32 rs[256];                   /* DX3 render states */
 static u32 rs_default[256];
 
@@ -234,6 +235,7 @@ static void sync_2d(void)
         }
     }
     IDirect3DTexture9_UnlockRect(ov_tex, 0);
+    drew = 1;
     /* draw the changed rectangle, transparent where nothing changed */
     IDirect3DDevice9_BeginScene(dev);
     set_target();
@@ -338,6 +340,10 @@ void d3d_show(u32 back, u32 prim)
     main_dev = i;
     if (!rt_s) return;
     sync_2d();
+    /* a frame that was only cleared (the game shows two empty ones when its
+       driver starts) is not shown: it flashed black over the loading screen */
+    if (!drew) return;
+    drew = 0;
     resolve();
     u32 bm, pm; int bw, bh, bp, bb, pw, ph, pp, pb;
     /* the picture into the primary's top-left, where the game's own software
@@ -515,7 +521,7 @@ static void flush_tris(void)
         }
     }
     IDirect3DDevice9_DrawIndexedPrimitiveUP(dev, D3DPT_TRIANGLELIST, minv, maxv - minv + 1, nidx / 3, idx, D3DFMT_INDEX16, dv, sizeof(TLV));
-    dirty3d = 1;
+    dirty3d = 1; drew = 1;
     nidx = 0;
 }
 
@@ -579,7 +585,7 @@ static void execute(EB *e)
                     if (k == 6 * 1024) { IDirect3DDevice9_DrawPrimitiveUP(dev, D3DPT_TRIANGLELIST, k / 3, q, sizeof(TLV)); k = 0; }
                 }
                 if (k) IDirect3DDevice9_DrawPrimitiveUP(dev, D3DPT_TRIANGLELIST, k / 3, q, sizeof(TLV));
-                dirty3d = 1;
+                dirty3d = 1; drew = 1;
             }
             break;
         case 2:   /* LINE: v1 v2 */
@@ -591,7 +597,7 @@ static void execute(EB *e)
                 TLV l[2] = { verts[a], verts[b] };
                 for (int k = 0; k < 2; k++) { l[k].x = (l[k].x + 0.5f) * N - 0.5f; l[k].y = (l[k].y + 0.5f) * N - 0.5f; }
                 IDirect3DDevice9_DrawPrimitiveUP(dev, D3DPT_LINELIST, 1, l, sizeof(TLV));
-                dirty3d = 1;
+                dirty3d = 1; drew = 1;
             }
             break;
         case 13:  /* SPAN */
