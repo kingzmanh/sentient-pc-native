@@ -1,1 +1,4 @@
 # hand-written natives: <addr> <C name> [wrap = the original stays callable]
+49e060 N_voice_scan wrap
+49d250 N_snd_play wrap
+408b40 N_base_dtor wrap

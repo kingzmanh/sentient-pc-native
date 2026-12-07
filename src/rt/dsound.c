@@ -34,13 +34,14 @@ typedef struct Buf {
     volatile u32 nf_pending;   /* set by the mixer thread, signalled on the game's side */
 } Buf;
 
-#define MAXB 256
+#define MAXB 4096   /* Sentient keeps 8 voices (duplicates) per loaded sound */
 static Buf *bufs[MAXB];
 static u32 vt_ds, vt_buf, vt_notify, obj_ds;
 static SDL_AudioDeviceID dev;
 static int muted;
 static volatile int nf_any;      /* a notify bit is waiting (skip the scan otherwise) */
 
+u32 dsound_buf_vtable(void) { return vt_buf; }
 static Buf *B(u32 obj) { u32 i = RD32(obj + 4); return (i < MAXB && bufs[i] && bufs[i]->obj == obj) ? bufs[i] : NULL; }
 
 static void gains(Buf *b)

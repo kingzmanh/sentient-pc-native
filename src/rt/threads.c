@@ -363,7 +363,15 @@ static Sync *event_of(u32 h)
     GH *g = gh_get(h);
     return g && g->kind == GH_EVENT ? &sync[g->obj] : NULL;
 }
-static void api_SetEvent(void) { Sync *s = event_of(ARG(0)); if (s) s->signaled = 1; RET(s != NULL, 1); }
+/* SetEvent lets a waiting thread run at once, as it would on its own CPU core:
+   Sentient's request-queue thread (4c16d0) loads resources the main thread
+   uses right after asking for them. */
+static void api_SetEvent(void)
+{
+    Sync *s = event_of(ARG(0));
+    if (s) { s->signaled = 1; thr_yield(); }
+    RET(s != NULL, 1);
+}
 static void api_ResetEvent(void) { Sync *s = event_of(ARG(0)); if (s) s->signaled = 0; RET(s != NULL, 1); }
 static void api_PulseEvent(void) { Sync *s = event_of(ARG(0)); if (s) s->signaled = 1; RET(s != NULL, 1); }
 
