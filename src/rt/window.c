@@ -647,6 +647,15 @@ void win_create(u32 wndproc, const char *title)
     hwnd = CreateWindowExA(0, "SentientPC", title, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
                            r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
     rt_log("window %dx%d (x%d)%s\n", 640 * k, 480 * k, k, hidden ? " hidden" : "");
+    {   /* no Windows open/close zoom animation: the first picture (the loading
+           screen) came up scaled and settled after ~0.3 s (user) */
+        HMODULE dm = LoadLibraryA("dwmapi.dll");
+        typedef HRESULT (WINAPI *dwmset_t)(HWND, DWORD, LPCVOID, DWORD);
+        dwmset_t set = dm ? (dwmset_t)(void *)GetProcAddress(dm, "DwmSetWindowAttribute") : NULL;
+        BOOL off = TRUE;
+        HRESULT hr = set ? set(hwnd, 3 /* DWMWA_TRANSITIONS_FORCEDISABLED */, &off, sizeof off) : E_FAIL;
+        rt_log("window: open/close animation off (%08lx)\n", (unsigned long)hr);
+    }
     d3d_ok = present_init(hwnd);
     int ww, wh;   /* NH_WINSIZE=WxH: client size for test runs / screenshots */
     const char *ws = getenv(ENV("WINSIZE"));
