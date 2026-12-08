@@ -100,7 +100,7 @@ void ddraw_flush(void)
    so its animation and fade then go on as before: about 3 s in all. */
 static void loading_hold(const u8 *pix, int pitch)
 {
-    static u32 last;
+    static u32 last, armed;
     u32 t = now_ms();
     if (last && t - last < 8000) return;
     int yellow = 0, dark = 1;
@@ -117,7 +117,12 @@ static void loading_hold(const u8 *pix, int pitch)
             u16 c = ((const u16 *)(pix + y * pitch))[x];
             if (c & 0xe71c) dark = 0;
         }
-    if (yellow < 80 || !dark) return;
+    if (yellow < 80 || !dark) { armed = 0; return; }
+    /* the game's first loading frame is drawn ~26 px right of its place (the
+       fade loop's next frames are centred): held, it showed shifted 1.5 s and
+       then jumped (user) - so the hold is on the second matching frame */
+    if (!armed || t - armed > 500) { armed = t ? t : 1; return; }
+    armed = 0;
     last = t;
     extern u32 guest_clock_paused;
     rec_gfx("loading screen up: held 1.5 s with the game's clock stopped (%d yellow pixels)", yellow);
