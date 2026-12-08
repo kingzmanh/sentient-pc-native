@@ -1,5 +1,5 @@
-/* The install itself: copies the user's four game CDs into one folder (they
- * are then all always "in the drive", so the game never asks for a disc), lays out what the original installer put on the hard
+/* The install itself: copies the user's game CD into one folder (it is then
+ * always "in the drive", so the game never asks for the disc), lays out what the original installer put on the hard
  * disk, and puts the PC executable in place with the game's own icon. */
 #include "setup.h"
 #include <stdlib.h>
@@ -292,7 +292,7 @@ int do_install(const InstallOpts *o, void (*cb)(u64, u64, void *), void *user)
     for (int n = 0; n < GAME_DISCS; n++) {
         c[n] = cd_open(o->cd[n]);
         if (!c[n] || !game_is_disc(c[n], n)) {
-            snprintf(msg, sizeof msg, c[n] ? "this is not disc %d of " GAME_TITLE : "disc %d is not a readable disc, image or folder", n + 1);
+            snprintf(msg, sizeof msg, c[n] ? "this is not the " GAME_TITLE " CD (disc %d)" : "disc %d is not a readable disc, image or folder", n + 1);
             for (int k = 0; k <= n; k++) if (c[k]) cd_close(c[k]);
             return fail(msg);
         }
@@ -305,7 +305,7 @@ int do_install(const InstallOpts *o, void (*cb)(u64, u64, void *), void *user)
     snprintf(cd, sizeof cd, "%s\\cd", game);
     if (!make_dirs(hd)) { for (int n = 0; n < GAME_DISCS; n++) cd_close(c[n]); return fail("cannot create the install folder"); }
 
-    /* 1. the discs: all four merged into drive D: of the game */
+    /* 1. the CD: copied as drive D: of the game */
     for (int n = 0; n < GAME_DISCS; n++) {
         setup_log("Copying disc %d: %s ...", n + 1, cd_describe(c[n]));
         int ok = cd_copy_all(c[n], cd, &pr);
@@ -370,11 +370,22 @@ int do_uninstall(const char *dir)
     RegDeleteKeyA(HKEY_CURRENT_USER, UNINSTALL_KEY);
     snprintf(p, sizeof p, "%s\\game", dir);
     delete_tree(p);
-    static const char *files[] = {GAME_SHORT ".exe", "uninstall.exe", GAME_SHORT ".ini", GAME_SHORT "_registry.txt", GAME_SHORT ".log", GAME_SHORT "_setup.log"};
+    static const char *files[] = {GAME_SHORT ".exe", "uninstall.exe", GAME_SHORT ".ini", GAME_SHORT "_registry.txt", GAME_SHORT ".log", GAME_SHORT "_setup.log",
+                                  "record_ffmpeg.log"};
     for (size_t i = 0; i < sizeof files / sizeof *files; i++) {
         snprintf(p, sizeof p, "%s\\%s", dir, files[i]);
         DeleteFileA(p);
     }
+    /* the flight recorder's logs (src/rt/recorder.c): <game>_rec[_test]_<gfx|sound>[_prev|_prev2|_prev3].txt */
+    static const char *kinds[] = {"_rec_gfx", "_rec_sound", "_rec_test_gfx", "_rec_test_sound"};
+    static const char *gens[] = {"", "_prev", "_prev2", "_prev3"};
+    for (size_t i = 0; i < sizeof kinds / sizeof *kinds; i++)
+        for (size_t j = 0; j < sizeof gens / sizeof *gens; j++) {
+            snprintf(p, sizeof p, "%s\\" GAME_SHORT "%s%s.txt", dir, kinds[i], gens[j]);
+            DeleteFileA(p);
+        }
+    snprintf(p, sizeof p, "%s\\shots", dir);   /* screenshots */
+    delete_tree(p);
     RemoveDirectoryA(dir);
     return 1;
 }

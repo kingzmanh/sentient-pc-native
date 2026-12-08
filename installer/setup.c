@@ -1,7 +1,7 @@
-/* Ring - PC Native setup.
+/* Sentient - PC Native setup.
  *
  * Usage: just run it.  Command line (testing / scripted installs):
- *   setup.exe /silent /cd <disc 1: iso|cue|drive|folder> /cd2 <disc 2> /cd3 <disc 3> /cd4 <disc 4>
+ *   setup.exe /silent /cd <the game CD: iso|cue|drive|folder>
  *             /dir <install folder> [/nodesktop] [/nostartmenu]
  *   uninstall.exe /uninstall [/quiet]
  */
@@ -138,12 +138,12 @@ static void build_ui(void)
 {
     int y = 14;
     mk("STATIC", "Install " GAME_TITLE " as a native Windows game.\n"
-                 "You need your copy of " GAME_TITLE ": all four CDs, as discs, ISO / BIN+CUE images or copied folders.",
+                 "You need your copy of " GAME_TITLE " (the PC CD): the disc, an ISO / BIN+CUE image or a copied folder.",
        0, 16, y, 600, 36, 0);
     y += 48;
     for (int n = 0; n < GAME_DISCS; n++) {
         char lab[16];
-        snprintf(lab, sizeof lab, "Disc %d:", n + 1);
+        if (GAME_DISCS == 1) snprintf(lab, sizeof lab, "Game CD:"); else snprintf(lab, sizeof lab, "Disc %d:", n + 1);
         mk("STATIC", lab, 0, 16, y + 4, 90, 20, 0);
         e_cd[n] = mk("EDIT", opts.cd[n], ES_AUTOHSCROLL, 110, y, 360, 24, 0);
         mk("BUTTON", "Image...", 0, 478, y, 66, 24, ID_CDF + n);
@@ -162,7 +162,7 @@ static void build_ui(void)
     prog = mk(PROGRESS_CLASSA, "", 0, 16, y, 598, 18, 0);
     SendMessageA(prog, PBM_SETRANGE32, 0, 1000);
     y += 24;
-    st = mk("STATIC", "Ready. About 2.6 GB of free space is needed.", 0, 16, y, 598, 20, 0);
+    st = mk("STATIC", "Ready. About 500 MB of free space is needed.", 0, 16, y, 598, 20, 0);
     y += 24;
     lst = mk("LISTBOX", "", WS_VSCROLL | WS_BORDER | LBS_NOINTEGRALHEIGHT, 16, y, 598, 110, 0);
     y += 120;
@@ -181,7 +181,7 @@ static void start_install(void)
     opts.startmenu = SendMessageA(c_start, BM_GETCHECK, 0, 0) == BST_CHECKED;
     opts.desktop = SendMessageA(c_desk, BM_GETCHECK, 0, 0) == BST_CHECKED;
     if (!all || !opts.dir[0]) {
-        MessageBoxA(hwnd, "Please choose all four discs and the install folder.", GAME_TITLE " setup", MB_ICONWARNING);
+        MessageBoxA(hwnd, "Please choose the game CD and the install folder.", GAME_TITLE " setup", MB_ICONWARNING);
         return;
     }
     busy = 1;
@@ -198,13 +198,13 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         int id = LOWORD(w);
         if (id >= ID_CDF && id < ID_CDF + GAME_DISCS) {
             char t[64];
-            snprintf(t, sizeof t, GAME_TITLE_FS " disc %d", id - ID_CDF + 1);
+            snprintf(t, sizeof t, GAME_TITLE_FS " CD image");
             browse_file(e_cd[id - ID_CDF], "CD images (*.iso;*.cue;*.bin)\0*.iso;*.cue;*.bin\0All files\0*.*\0", t);
             return 0;
         }
         if (id >= ID_CDD && id < ID_CDD + GAME_DISCS) {
             char t[64];
-            snprintf(t, sizeof t, GAME_TITLE_FS " disc %d (drive or folder)", id - ID_CDD + 1);
+            snprintf(t, sizeof t, GAME_TITLE_FS " CD (drive or folder)");
             browse_folder(e_cd[id - ID_CDD], t);
             return 0;
         }
@@ -317,7 +317,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
     logf = fopen(logp, "w");
     setup_log("setup started");
     find_defaults();
-    setup_log("defaults: cd '%s' '%s' '%s' '%s' dir '%s'", opts.cd[0], opts.cd[1], opts.cd[2], opts.cd[3], opts.dir);
+    for (int n = 0; n < GAME_DISCS; n++) setup_log("default: disc %d '%s'", n + 1, opts.cd[n]);
+    setup_log("default: dir '%s'", opts.dir);
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : "";
         if (!_stricmp(a, "/silent")) silent = 1;
@@ -349,7 +350,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
     wc.lpszClassName = GAME_ID "Setup";
     wc.hIcon = LoadIconA(inst, MAKEINTRESOURCEA(1));
     RegisterClassA(&wc);
-    RECT r = {0, 0, 630, 516};
+    RECT r = {0, 0, 630, 350 + 32 * GAME_DISCS};   /* fits build_ui: the buttons end at 334 + 32 per disc */
     AdjustWindowRect(&r, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
     hwnd = CreateWindowA(GAME_ID "Setup", GAME_TITLE " - PC Native Setup", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
                          CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, inst, NULL);
