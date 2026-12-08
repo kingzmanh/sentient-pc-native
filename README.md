@@ -7,6 +7,11 @@ written for today's PCs. It doesn't use compatibility layers, wrappers or an emu
 
 **This repository contains no game files.** You need your own copy of the game (the PC CD).
 
+![Main menu](docs/media/menu.jpg)
+![A thought bubble in the docking bay, widescreen](docs/media/thought_bubble.jpg)
+![The hangar window](docs/media/hangar_window.jpg)
+![Walking through the docking bay](docs/media/walking.jpg)
+
 ## Building (dev)
 
 MSYS2 MinGW64 with SDL2:
