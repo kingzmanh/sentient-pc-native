@@ -1,4 +1,4 @@
-/* PC Native setup */
+/* CD sources (import.c): an ISO / BIN+CUE image, a drive or a folder, and file helpers */
 #pragma once
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>

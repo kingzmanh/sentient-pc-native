@@ -25,3 +25,4 @@ record_ffmpeg.log
 *.mp4
 aitest/
 *_rec_*.txt
+installer/Output/

@@ -1,7 +1,7 @@
 /* file helpers for the installer */
 #include <stdlib.h>
 #include <string.h>
-#include "setup.h"
+#include "cdsrc.h"
 
 void progress_add(Progress *p, u64 n)
 {

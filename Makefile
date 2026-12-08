@@ -17,7 +17,7 @@ SDL_LIBS   := $(shell sdl2-config --static-libs | sed 's/-lSDL2main//;s/-mwindow
 
 CFLAGS_GEN := -std=gnu11 -O2 -g0 -fwrapv -fno-strict-aliasing -w -Isrc/rt
 CFLAGS_RT  := -DSDL_MAIN_HANDLED -std=gnu11 -O2 -g -Wall -Wno-unused-function -fwrapv -fno-strict-aliasing -Isrc/rt $(SDL_CFLAGS)
-LIBS       := -static $(SDL_LIBS) -ld3d9 -lwinmm -lgdi32 -lm
+LIBS       := -static $(SDL_LIBS) -ld3d9 -lwinmm -lgdi32 -lcomdlg32 -lm
 
 $(shell $(PY) tools/gen_apitab.py >/dev/null)
 GEN_SRCS := $(wildcard src/gen/*/*.c)
@@ -54,23 +54,10 @@ clean:
 
 .PHONY: all gen clean
 
-# ---- release: game exe without the game's icon (setup puts it in from the
-# user's CD) and the setup program with that exe inside ----
-release: build/release/game.exe build/setup.exe
-	cp build/setup.exe "Sentient PC Setup.exe"
-
-build/release/game.exe: $(OBJS)
-	@mkdir -p build/release
-	$(CC) -mwindows -o $@ $^ $(LIBS)
-	strip $@
-
-SETUP_SRCS := $(wildcard installer/*.c)
-SETUP_LIBS := -lcomctl32 -lcomdlg32 -lole32 -luuid -lshell32 -ladvapi32
-
-$(B)/setup_res.o: installer/setup.rc installer/setup.manifest build/release/game.exe
-	windres -I installer $< -o $@
-
-build/setup.exe: $(SETUP_SRCS) installer/setup.h installer/install.h src/rt/game.h $(B)/setup_res.o
-	$(CC) -O2 -Wall -Wno-format-truncation -mwindows -static -Isrc/rt -o $@ $(SETUP_SRCS) $(B)/setup_res.o $(SETUP_LIBS)
+# ---- release: the Inno Setup installer (installer/sentient.iss) around Sentient.exe;
+# it asks for the player's own CD and runs `Sentient.exe --import` (src/rt/import.c) ----
+ISCC ?= /c/Users/Msi/AppData/Local/Programs/Inno Setup 6/ISCC.exe
+release: $(EXE)
+	"$(ISCC)" -Q installer/sentient.iss
 
 .PHONY: release

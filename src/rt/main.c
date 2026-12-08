@@ -363,6 +363,19 @@ int main(int argc, char **argv)
     if (trace_api) trace_from = (u32)atoi(getenv(ENV("TRACEAPI")));
     api_stat_on = getenv(ENV("APISTAT")) != NULL;
     if (getenv(ENV("HIDDEN"))) SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+    {   /* your copy of the game -> game\ (import.c): the installer's step, or asked on the first start */
+        int game_import(const char *from), import_have_game(void), import_ask(void);
+        for (int i = 1; i < argc; i++)
+            if (!strcmp(argv[i], "--import") && i + 1 < argc) {
+                int r = game_import(argv[i + 1]);
+                if (rt_logf) fclose(rt_logf);
+                return r;
+            }
+        if (!import_have_game()) {
+            rt_log("no game files in %s\n", rt_root);
+            if (getenv(ENV("HIDDEN")) || import_ask()) { if (rt_logf) fclose(rt_logf); return 1; }
+        }
+    }
 
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_TIMER) < 0) rt_fatal("SDL: %s", SDL_GetError());
     /* 1 ms timer resolution: the game's clocks are timeGetTime, and Windows

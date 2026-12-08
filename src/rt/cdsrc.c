@@ -3,7 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
-#include "setup.h"
+#include "cdsrc.h"
 
 typedef struct { char name[64]; u32 lba, size; int dir; } IsoEnt;
 

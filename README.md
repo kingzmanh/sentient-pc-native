@@ -1,105 +1,108 @@
-# Sentient – PC Native
+# Sentient — PC native
 
-A native port of *Sentient* (Psygnosis / Visual Sciences, 1997) for modern Windows.
-The game's own Windows code (`SENTIENT.EXE`, MSVC 4.2) is converted from x86 machine code to C by a static
-recompiler and runs on a new runtime that replaces Windows 95, DirectDraw, Direct3D 3 and DirectSound with code
-written for today's PCs. It doesn't use compatibility layers, wrappers or an emulator.
-
-**This repository contains no game files.** You need your own copy of the game (the PC CD).
-
-![The docking bay, widescreen, 3D rendered at 4x](docs/media/docking_bay.jpg)
-
-## Screenshots
+Sentient (Psygnosis / Visual Sciences, 1997, the Windows version) running as a native Windows program.
+The game's own x86 code (`SENTIENT.EXE`, MSVC 4.2) is translated to C ahead of time by our recompiler (`tools/recomp.py`) and compiled into `Sentient.exe`; Windows 95, DirectDraw, Direct3D 3 and DirectSound are replaced by PC code written for today's Windows (`src/rt`).
+No game data is included: you supply your own copy of the PC CD.
 
 | | |
 |---|---|
-| ![Main menu](docs/media/main_menu.jpg) | ![Thought bubble](docs/media/thought_bubble.jpg) |
-| Main menu | A thought bubble |
-| ![Docking bay window](docs/media/hangar_window.jpg) | ![The alarm](docs/media/alarm_steam.jpg) |
-| The docking bay window, widescreen at 4x | The red alarm and leaking steam |
+| ![Main menu](docs/menu.png) | ![A thought bubble in the docking bay](docs/thought.png) |
+| ![The docking bay window](docs/window.png) | ![The docking bay](docs/docking-bay.png) |
 
-### Internal resolution: the 3D is rendered again at up to 4x
+Features: the original game; its 3D drawn again at up to 4x (2560x1920) instead of 320x240; widescreen 3D; optional perspective-correct textures; fixes for two of the original's own bugs (sounds that came out far too quiet, textures that bent at the screen corners); loading screens that stay up long enough to read; WASD; upscale filters and sharpening; fullscreen.
 
-![Original 320x240 vs 4x](docs/media/original_1x_vs_4x.jpg)
+## Install
 
-Left: the game's original 320x240 picture. Right: the same view rendered by the game's own 3D at 4x
-(2560x1920). Menus, thought bubbles and other pictures stay as drawn, while all 3D geometry gets the extra
-detail.
+Run `Sentient-PC-Native-Setup.exe`. It asks for your own copy of the game:
 
-## What's new compared to the original
+- the **CD image** (`.iso`, `.cue` or `.bin`), or
+- **WINSENT.EXE** on the disc in your drive, or in a folder with a copy of the disc.
 
-- **Real higher resolution for the 3D** – Video > Internal Resolution (3D): 1x–4x (4x default). The game
-  always draws 320x240; its Direct3D scenes are now drawn at up to 2560x1920, not just scaled up.
-- **Widescreen** – Video > Widescreen (on by default): the 3D fills the monitor's width as one picture,
-  while the menus and pictures keep their 4:3 shape in the middle.
-- **Perspective-correct textures** – Video menu, off by default (off = the original look, where floor and
-  wall textures bend as you move, like on the PlayStation).
-- **WASD** alongside the cursor keys.
-- **Fixes for the original's own bugs** – sounds that came out far too quiet (the alarm took over the
-  distance of a sound that had already ended) and textures that bent at the screen corners.
-- **Loading screens** stay up long enough to be seen (about 3 seconds).
-- **Presentation** – upscale filters (edge-adaptive FSR-style, bicubic, nearest, bilinear, sharp bilinear,
-  xBR), contrast-adaptive sharpening, any window size, Alt+Enter fullscreen.
+Setup copies the CD into the game folder (about 450 MB, so the disc is never needed again) and lays out the files the game's own Windows installer put on the hard disk. Nothing else is needed.
 
-## Installing
+Without the installer: start `Sentient.exe`; on first start it asks for the same files. `Sentient.exe --import FILE` does the same step from the command line.
 
-1. Download **`Sentient PC Setup.exe`** from [Releases](../../releases).
-2. Run it and point it at your game CD: the disc, an image (`.iso`, `.bin`/`.cue`) or a folder with a copy of
-   the disc. An image next to the setup and a disc in the drive are found by themselves. Choose a folder and
-   press Install.
-3. Start the game from the Start menu or desktop shortcut.
+The installer is built with Inno Setup: `ISCC installer\sentient.iss` (or `make release`).
 
-The setup copies the CD (about 450 MB, so the disc is never needed again) and lays out the hard-disk files
-the way the game's own Windows installer did. Nothing is downloaded. An uninstaller is included
-(Apps & features).
+## Play
 
-**Options** (menu bar of the game window, or `sentient.ini` next to the exe): Video – Internal Resolution
-(3D), Smooth textures, Perspective-correct textures, Renderer, Widescreen, Upscale Filter, Sharpening;
-View – Window Size, Fullscreen, Show FPS.
+| Key / mouse | Does |
+|---|---|
+| W A S D or the cursor keys | Walk and turn |
+| Right mouse button (held) | Look around |
+| Page Up / Page Down | Look up / down |
+| `,` / `.` | Sidestep left / right |
+| Left click | Talk to people, open doors, use things |
+| Space | Open a door / access |
+| C | Hand cursor |
+| Enter | Select / talk |
+| H / X | Happy / sad face |
+| P, then Enter | Pause, then the game's menu (save, load, options, quit) |
+| Esc | Skip a movie / cancel |
+| Alt+Enter | Fullscreen |
 
-**Controls** (Help > Controls): W A S D or the cursor keys walk and turn, the right mouse button (held)
-looks around, Page Up / Page Down look up and down, `,` and `.` sidestep. Left click talks to people, opens
-doors and uses things; Space opens a door, C gives the hand cursor, Enter selects and talks. P pauses, then
-Enter opens the game's menu (save, load, options, quit). Esc skips a movie.
+The menu bar of the game window (in window mode) has the PC options:
 
-## Status
+| Menu | Options |
+|---|---|
+| Video | Internal Resolution (3D) 1x–4x (4x default), Smooth textures, Perspective-correct textures (off = the original look), Renderer (Direct3D or the game's own software renderer), Widescreen (on by default), Upscale Filter, Sharpening |
+| View | Window Size, Fullscreen, Show FPS |
+| Help | Controls, About |
 
-Tested: intro movies, main menu, New Game, the loading screen, the docking bay (walking, looking around,
-thought bubbles, the alarm), installing and uninstalling.
+Settings are kept in `sentient.ini`, the game's own settings in `sentient_registry.txt`, both next to the exe.
+Uninstalling leaves the `game` folder (your copied CD and the game's own files), so nothing the game wrote there is lost; delete it by hand if you no longer want it.
+`sentient.log` records what the runtime did; `sentient_rec_gfx.txt` and `sentient_rec_sound.txt` record the pictures shown and the sounds played (F11 puts a mark in them).
 
-## Building
+## Build
 
-Windows Python 3 with capstone + Pillow, MSYS2 MINGW64 (gcc, SDL2), Ghidra only to remake the function list.
+Needs an MSYS2 MINGW64 shell, Windows Python 3 with capstone and Pillow, and a copy of your CD. Ghidra is only needed to remake the function list.
 
-1. Make the play folders from a copy of the CD: `python tools/mkgame.py <extracted CD folder>`
-   (`game/hd/` = the installed game folder, `game/cd/` = the CD, `gamedata/sentient.exe` = the game's
-   Windows program).
-
-```bash
-make gen                     # recompile sentient.exe -> src/gen/ (uses re/sentient/functions.tsv)
-make -j8                     # build Sentient.exe
-make release                 # build/setup.exe with the game exe inside -> "Sentient PC Setup.exe"
-./run_test.sh 30             # hidden, muted test run
+```
+pacman -S --needed make mingw-w64-x86_64-gcc mingw-w64-x86_64-SDL2
+python tools/mkgame.py <folder with a copy of the CD>   # game/hd, game/cd and gamedata/sentient.exe
+make gen       # recompiles gamedata/sentient.exe to src/gen/ (uses re/sentient/functions.tsv)
+make -j8       # Sentient.exe
+make release   # installer/Output/Sentient-PC-Native-Setup.exe
 ```
 
-Test switches: `SENT_SHOT=ms;ms`, `SENT_HISHOT=1`, `SENT_SHOTOUT=1`, `SENT_KEYS=ms:vk[:hold];…`,
-`SENT_CLICK=x,y,ms;…`, `SENT_DRAG=ms,dx,dy,steps`, `SENT_RENDER=n`, `SENT_WIDE=n`, `SENT_PERSP=0/1`,
-`SENT_WINSIZE=WxH`, `SENT_RECORD=file.mp4` (+ `_FROM`, `_MS`), `SENT_D3D320=1` (the original 320x240 picture).
+The generated C in `src/gen/` is made from the game's program, so it is not in this repository.
 
-## Layout
+## How it is put together
 
-| Path | What |
+| Part | What it is |
 |---|---|
-| `src/rt/` | the runtime: Win32 (kernel/user/GDI), guest threads as fibers, virtual memory |
-| `src/rt/ddraw.c`, `dsound.c`, `dinput.c` | DirectDraw (16-bit), DirectSound (SDL), DirectInput |
-| `src/rt/d3d.c` | the game's Direct3D 3 (execute buffers) on Direct3D 9, 3D at N x |
-| `src/rt/sentient_game.c` | game hooks: widescreen, perspective-correct textures, the original's bug fixes |
-| `src/rt/present.c` | Direct3D 9 presenter, filters, Video menu, settings |
-| `src/rt/recorder.c` | flight recorder (`sentient_rec_gfx.txt`, `sentient_rec_sound.txt`) |
-| `tools/recomp.py`, `tools/x86an.py`, `tools/pe.py` | x86 -> C recompiler, code analysis, PE loader |
-| `tools/native_sentient.txt` | game functions wrapped by native C |
-| `re/sentient/functions.tsv` | Ghidra's function list of `sentient.exe` |
-| `installer/` | the setup: the CD, the original Windows install's files, uninstaller |
+| `tools/recomp.py`, `tools/x86an.py`, `tools/pe.py` | x86 to C recompiler, code analysis, PE loader |
+| `re/sentient/functions.tsv` | Ghidra's function list of `sentient.exe`, where the recompiler starts |
+| `tools/native_sentient.txt` | game functions replaced or wrapped by native C |
+| `src/rt/main.c`, `pe.c`, `win32.c`, `threads.c`, `vmem.c` | the runtime: loads the game's program, Windows (kernel / user / GDI), guest threads as fibers, virtual memory |
+| `src/rt/d3d.c` | the game's Direct3D 3 (execute buffers) drawn on Direct3D 9 at N x |
+| `src/rt/ddraw.c`, `dsound.c`, `dinput.c` | DirectDraw, DirectSound (mixed through SDL2), DirectInput |
+| `src/rt/present.c` | Direct3D 9 output: upscale filters, sharpening, the menu bar, settings |
+| `src/rt/sentient_game.c` | game hooks: widescreen, perspective-correct textures, the original's bug fixes, mouse look |
+| `src/rt/import.c`, `cdsrc.c` | your CD (image, drive or folder) to the game folder |
+| `src/rt/recorder.c` | the flight recorder logs |
+| `installer/sentient.iss` | the Windows installer |
 
-Fan preservation project, not affiliated with Psygnosis, Visual Sciences, Sony or the game's other
-publishers. All trademarks belong to their owners.
+- The game always draws a 320x240 picture. Its Direct3D scenes are drawn into a render target 2N times that size (2560x1920 at 4x); 2D pictures drawn by the game are laid over it at their own size.
+- Widescreen widens what the game's 3D engine keeps on screen (its clip rectangle and visibility tests) while the projection stays the same, so the middle of the picture is exactly the 4:3 one.
+- Perspective-correct textures: the game maps textures without perspective, like the PlayStation version. The option keeps each polygon's depth from the game's own transform and gives Direct3D the 1/depth it needs.
+- Code that modifies itself (the movie decoder and span drawers patch their own instructions) is read from the game's memory at run time.
+
+## Testing
+
+Everything here runs with no window on screen and no sound.
+
+```
+./run_test.sh 30                                 # hidden, muted 30 s run; sentient.log and sentient_rec_test_*.txt
+SENT_KEYS="1000:1b;2000:1b" SENT_CLICK="144,64,30000" ./run_test.sh 50   # Esc past the intro, start a new game
+SENT_SHOT="44000" SENT_HISHOT=1 ./run_test.sh 46   # screenshots: shots/shot_*.bmp (320x240) and hishot_*.bmp (the N x picture)
+SENT_RECORD=run.mp4 SENT_RECORD_FROM=20000 SENT_RECORD_MS=20000 ./run_test.sh 45   # the presented picture as a video
+Sentient.exe --import FILE                       # the installer's step: copies the CD into game\
+```
+
+Other switches: `SENT_DRAG=ms,dx,dy,steps` (right-button look), `SENT_RENDER=n`, `SENT_WIDE=n`, `SENT_PERSP=0/1`, `SENT_WINSIZE=WxH`, `SENT_SHOTOUT=1`, `SENT_D3D320=1` (the game's original 320x240 picture).
+
+## Credits
+
+Sentient © 1997 Psygnosis / Visual Sciences. This repository contains none of the game's code or data.
+Sound output, audio mixing and timers use SDL2.
