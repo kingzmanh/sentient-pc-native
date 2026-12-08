@@ -634,7 +634,11 @@ static void flush_tris(void)
            Direct3D 9 always divides by rhw - with 0 the textures smeared into
            streaks and polygons near the camera vanished.  rhw 1 everywhere
            = the same affine mapping (depth comes from z) */
-        if (!rs[4] || !(dv[i].rhw > 0.f)) dv[i].rhw = 1.f;
+        {   /* Video > Perspective-correct textures: the scene's vertices carry
+               1/depth from the game's transform (N_scene_tlv) */
+            extern int opt_persp;
+            if (!(opt_persp && verts[i].s == 1 && dv[i].rhw > 0.f) && (!rs[4] || !(dv[i].rhw > 0.f))) dv[i].rhw = 1.f;
+        }
         /* 1997 drivers did not clip pre-transformed vertices on depth;
            Direct3D 9 drops pixels outside 0..1 (polygons right at the camera,
            e.g. a low ceiling, would vanish) - keep them inside */

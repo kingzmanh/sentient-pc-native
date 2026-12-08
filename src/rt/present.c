@@ -28,6 +28,7 @@ int opt_panosharp = 1;
 int opt_wide = WIDESCREEN_ENABLED;
 int opt_moviefillwide = 0;   /* movies zoomed to the wide shape (crops top / bottom) */
 int opt_render = 4;       /* internal resolution of the 3D: N x the 640x480 screen (d3d.c: 2N x the game's 320x240) */
+int opt_persp = 0;       /* perspective-correct textures (the game draws them without: floors bend and change as you move) */
 int opt_texsmooth = 1;    /* Direct3D textures filtered (bilinear) instead of the game's nearest */
 int opt_renderer = 1;     /* 1 = Direct3D (sharp N x 3D), 0 = the game's software renderer (the original look); next start */
 static char ini_path[700];
@@ -622,6 +623,8 @@ void settings_load(void)
     opt_texsmooth = ini_int("video", "SmoothTextures", 0, 0, 1);   /* off = the game's own blocky texels */
     opt_renderer = ini_int("video", "Renderer", 1, 0, 1);
     if (getenv(ENV("TEXSMOOTH"))) opt_texsmooth = atoi(getenv(ENV("TEXSMOOTH")));
+    opt_persp = ini_int("video", "PerspectiveTextures", 0, 0, 1);   /* off = the original look */
+    if (getenv(ENV("PERSP"))) opt_persp = atoi(getenv(ENV("PERSP")));
     if (getenv(ENV("RENDER"))) opt_render = atoi(getenv(ENV("RENDER")));
     if (getenv(ENV("SCALE"))) opt_scale = atoi(getenv(ENV("SCALE"))) & 7;
     if (opt_scale > 4) opt_scale = 4;
@@ -653,12 +656,13 @@ static void settings_save(void)
 #endif
     put("RenderScale", opt_render);
     put("SmoothTextures", opt_texsmooth);
+    put("PerspectiveTextures", opt_persp);
     put("Renderer", opt_renderer);
 }
 
 /* ---------------- menu bar ---------------- */
 enum { ID_FILTER = 1000, ID_SHARP = 1010, ID_FXAA = 1020, ID_ASPECT = 1030, ID_WIN = 1040, ID_FULLSCREEN = 1050,
-       ID_SHOWFPS = 1051, ID_CONTROLS = 1060, ID_ABOUT = 1061, ID_SCALE = 1070, ID_MOVIECOLOR = 1080, ID_RENDER = 1090, ID_MOVIEFULL = 1081, ID_MOVIEDEBLOCK = 1082, ID_MOVIEDEBAND = 1083, ID_WIDE = 1100, ID_MOVIEFILLWIDE = 1084, ID_TEXSMOOTH = 1110, ID_RENDERER = 1120 };
+       ID_SHOWFPS = 1051, ID_CONTROLS = 1060, ID_ABOUT = 1061, ID_SCALE = 1070, ID_MOVIECOLOR = 1080, ID_RENDER = 1090, ID_MOVIEFULL = 1081, ID_MOVIEDEBLOCK = 1082, ID_MOVIEDEBAND = 1083, ID_WIDE = 1100, ID_MOVIEFILLWIDE = 1084, ID_TEXSMOOTH = 1110, ID_PERSP = 1111, ID_RENDERER = 1120 };
 static HMENU g_menu;
 static WINDOWPLACEMENT wpl = { sizeof wpl };
 
@@ -674,6 +678,7 @@ static void update_checks(void)
     CheckMenuItem(g_menu, ID_MOVIEDEBAND, MF_BYCOMMAND | (opt_moviedeband ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuRadioItem(g_menu, ID_RENDER + 1, ID_RENDER + 4, ID_RENDER + opt_render, MF_BYCOMMAND);
     CheckMenuItem(g_menu, ID_TEXSMOOTH, MF_BYCOMMAND | (opt_texsmooth ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuItem(g_menu, ID_PERSP, MF_BYCOMMAND | (opt_persp ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuRadioItem(g_menu, ID_RENDERER, ID_RENDERER + 1, ID_RENDERER + opt_renderer, MF_BYCOMMAND);
 #if WIDESCREEN_ENABLED
     CheckMenuRadioItem(g_menu, ID_WIDE, ID_WIDE + 4, ID_WIDE + opt_wide, MF_BYCOMMAND);
@@ -723,6 +728,7 @@ static HMENU build_menu(void)
     AppendMenuW(rend, MF_STRING | MF_GRAYED, 0, L"(the game itself draws 320x240; Direct3D renderer)");
     AppendMenuW(video, MF_POPUP, (UINT_PTR)rend, L"&Internal Resolution (3D)");
     AppendMenuW(video, MF_STRING, ID_TEXSMOOTH, L"Smooth &textures  (off = the game's blocky texels)");
+    AppendMenuW(video, MF_STRING, ID_PERSP, L"&Perspective-correct textures  (off = the original bending floors)");
     HMENU rdr = CreatePopupMenu();
     AppendMenuW(rdr, MF_STRING, ID_RENDERER + 1, L"Direct3D  (sharp 3D at the internal resolution - default)");
     AppendMenuW(rdr, MF_STRING, ID_RENDERER + 0, L"Software  (the game's own 320x240 renderer, the original look)");
@@ -810,6 +816,7 @@ int present_menu_command(int id)
     else if (id == ID_MOVIEDEBAND) opt_moviedeband = !opt_moviedeband;
     else if (id > ID_RENDER && id <= ID_RENDER + 4) { opt_render = id - ID_RENDER; void d3d_rescale(void); d3d_rescale(); }
     else if (id == ID_TEXSMOOTH) opt_texsmooth = !opt_texsmooth;
+    else if (id == ID_PERSP) opt_persp = !opt_persp;
     else if (id >= ID_RENDERER && id <= ID_RENDERER + 1) opt_renderer = id - ID_RENDERER;
     else if (id >= ID_SCALE && id <= ID_SCALE + 4) opt_scale = id - ID_SCALE;
     else if (id == ID_SHOWFPS) { opt_showfps = !opt_showfps; if (!opt_showfps) SetWindowTextA(hwnd, GAME_TITLE); }

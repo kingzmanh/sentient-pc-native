@@ -363,6 +363,7 @@ void N_clip_poly(void)
    not brighten anything.  The writer leaves the specular colour 0 and the game
    never turns specular on: its vertices are marked there (1), and d3d.c draws
    marked textured triangles with MODULATE2X. */
+static void persp_tlv(u32 P, int n0, u32 dest, u32 n, int ox, int oy, float tw, float thh);
 void N_scene_tlv(void)
 {
     u32 th = cpu.r[R_ECX], dest = RD32(cpu.r[R_ESP] + 4);
@@ -444,6 +445,146 @@ void N_scene_tlv(void)
                     done = 1;
                 }
             }
+        persp_tlv(P, n0, dest, n, ox, oy, tw, thh);
+    }
+}
+
+/* ---------------- Video > Perspective-correct textures ----------------
+   The game maps textures without perspective (TEXTUREPERSPECTIVE off, rhw 0,
+   as on the PlayStation): big floor polygons bend, and the picture changes
+   when the game switches between one big polygon and 4 smaller ones by
+   distance.  The polygon the triangle writer gets (P, a 0x44-byte copy) has
+   lost the depth, so 462c50 (cdecl: polygon, the submit of 462d20 / 462e10)
+   is wrapped: its vertices still index the transformed vertices (+0x44 ->
+   0x55896c + i * 32, depth at +8), or for polygons cut at the near plane they
+   are the records at 0x558b68 / 0x558a78 (28 bytes, depth +8, screen +0xc).
+   The depths are kept by the polygon's screen positions and texture
+   positions; N_scene_tlv gives its vertices rhw = 16 / depth. */
+typedef struct { s16 k[16]; int n; u32 frame; float z[4]; } PolyZ;
+static PolyZ polyz[65536];
+static u32 polyz_slot(u32 P, int n, s16 *k)
+{
+    u32 h = 2166136261u;
+    for (int i = 0; i < n; i++) {
+        k[i * 4] = (s16)RD16(P + i * 12); k[i * 4 + 1] = (s16)RD16(P + i * 12 + 2);
+        k[i * 4 + 2] = (s16)RD16(P + i * 12 + 8); k[i * 4 + 3] = (s16)RD16(P + i * 12 + 10);
+        for (int j = 0; j < 4; j++) h = (h ^ (u16)k[i * 4 + j]) * 16777619u;
+    }
+    return h & 65535;
+}
+static u32 polyz_stored, polyz_hit, polyz_miss, polyz_calls, polyz_noxy, polyz_noz;
+void N_poly_submit(void)
+{
+    u32 p = RD32(cpu.r[R_ESP] + 4);
+    rt_wrap_orig("N_poly_submit", NULL)();
+    extern int opt_persp;
+    if (!opt_persp || !p) return;
+    polyz_calls++;
+    int n = (s16)RD16(p + 0x40);
+    if (n < 3 || n > 4) return;
+    float z[4];
+    u32 vb = RD32(0x55896c);
+    for (int i = 0; i < n; i++) {
+        s16 x = (s16)RD16(p + i * 12), y = (s16)RD16(p + i * 12 + 2);
+        s32 d = 0;
+        if (p == 0x558b08) {   /* cut at the near plane: one of the records */
+            for (int r = 0; r < 10 && !d; r++) {
+                u32 a = (r < 5 ? 0x558b68 : 0x558a78) + (r % 5) * 28;
+                if ((s16)RD16(a + 0xc) == x && (s16)RD16(a + 0xe) == y) d = (s32)RD32(a + 8);
+            }
+        } else if (vb) {
+            u32 a = vb + (s16)RD16(p + 0x44 + 2 * i) * 32;
+            if ((s16)RD16(a + 0xc) == x && (s16)RD16(a + 0xe) == y) d = (s32)RD32(a + 8);
+            else { polyz_noxy++; return; }
+        }
+        if (d <= 0) {
+            static int said;
+            if (said < 12 && getenv("SENT_PZLOG") && p != 0x558b08) {
+                u32 a = vb + (s16)RD16(p + 0x44 + 2 * i) * 32;
+                said++;
+                rec_gfx("PZ no depth: vertex %d record %08x %08x %08x %04x,%04x %08x %08x %08x %08x", (s16)RD16(p + 0x44 + 2 * i), RD32(a), RD32(a + 4), RD32(a + 8),
+                        RD16(a + 0xc), RD16(a + 0xe), RD32(a + 0x10), RD32(a + 0x14), RD32(a + 0x18), RD32(a + 0x1c));
+            }
+            polyz_noz++; return;
+        }
+        z[i] = (float)d;
+    }
+    s16 k[16];
+    u32 h = polyz_slot(p, n, k), fr = rec_frame;
+    PolyZ *e = &polyz[h];
+    for (int t = 0; t < 8; t++) {   /* this frame's other polygons keep their slots */
+        e = &polyz[(h + t) & 65535];
+        if (e->frame != fr || (e->n == n && !memcmp(e->k, k, n * 4 * sizeof(s16)))) break;
+    }
+    memcpy(e->k, k, sizeof k); e->n = n; e->frame = fr;
+    for (int i = 0; i < n; i++) e->z[i] = z[i];
+    polyz_stored++;
+}
+
+static void persp_tlv(u32 P, int n0, u32 dest, u32 n, int ox, int oy, float tw, float thh)
+{
+    extern int opt_persp;
+    if (!opt_persp || !P || (n0 != 3 && n0 != 4)) return;
+    s16 k[16];
+    memset(k, 0, sizeof k);
+    u32 h = polyz_slot(P, n0, k);
+    PolyZ *e = &polyz[h];
+    for (int t = 0; t < 8; t++) {
+        e = &polyz[(h + t) & 65535];
+        if (e->n == n0 && !memcmp(e->k, k, n0 * 4 * sizeof(s16))) break;
+    }
+    if (e->n != n0 || memcmp(e->k, k, n0 * 4 * sizeof(s16))) {
+        static int on = -1, said;   /* TEST SENT_PZLOG: polygons without a depth */
+        if (on < 0) on = getenv("SENT_PZLOG") != NULL;
+        extern u32 t0;
+        if (on && said < 200 && now_ms() - t0 > 41000) {
+            said++;
+            if (said == 1) rec_gfx("PZ state-0 polygon function %08x", RD32(0x557740));
+            rec_gfx("PZ miss n %d: %d,%d %d,%d | %d,%d %d,%d | %d,%d %d,%d | %d,%d %d,%d flags %02x | slot n %d %d,%d %d,%d", n0, k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7],
+                    k[8], k[9], k[10], k[11], k[12], k[13], k[14], k[15], MEM[P + 0x43], e->n, e->k[0], e->k[1], e->k[2], e->k[3]);
+        }
+        polyz_miss++; return;
+    }
+    polyz_hit++;
+    {   /* recorder: how many polygons got their depth (every ~4000) */
+        static u32 last;
+        if (polyz_hit + polyz_miss - last >= 4000) {
+            last = polyz_hit + polyz_miss;
+            rec_gfx("GAME perspective: polygons with depth %u, without %u (stored %u of %u, screen differs %u, no depth %u)", polyz_hit, polyz_miss, polyz_stored, polyz_calls, polyz_noxy, polyz_noz);
+        }
+    }
+    float px[4], py[4], pu[4], pv[4];
+    for (int i = 0; i < n0; i++) {
+        px[i] = (float)(k[i * 4] + ox); py[i] = (float)(k[i * 4 + 1] + oy);
+        pu[i] = (float)k[i * 4 + 2]; pv[i] = (float)k[i * 4 + 3];
+    }
+    for (u32 q = 0; q < n; q++) {
+        float *v = (float *)(MEM + dest + q * 32);
+        int i;
+        for (i = 0; i < n0; i++) if (v[0] == px[i] && v[1] == py[i]) break;
+        if (i < n0) { v[3] = 16.f / e->z[i]; continue; }
+        /* a point the clipper made: 1 / depth and texture / depth are linear on screen */
+        int tri[2][3] = { { 0, 1, 2 }, { 0, 2, 3 } }, best = -1;
+        float bl[3] = { 0, 0, 0 }, bmin = -1e30f;
+        for (int t = 0; t < (n0 == 4 ? 2 : 1); t++) {
+            int a = tri[t][0], b = tri[t][1], c = tri[t][2];
+            float d = (py[b] - py[c]) * (px[a] - px[c]) + (px[c] - px[b]) * (py[a] - py[c]);
+            if (d > -1e-6f && d < 1e-6f) continue;
+            float la = ((py[b] - py[c]) * (v[0] - px[c]) + (px[c] - px[b]) * (v[1] - py[c])) / d;
+            float lb = ((py[c] - py[a]) * (v[0] - px[c]) + (px[a] - px[c]) * (v[1] - py[c])) / d;
+            float lc = 1.f - la - lb, mn = la < lb ? (la < lc ? la : lc) : (lb < lc ? lb : lc);
+            if (mn > bmin) { bmin = mn; best = t; bl[0] = la; bl[1] = lb; bl[2] = lc; }
+        }
+        if (best < 0) { v[3] = 16.f / e->z[0]; continue; }
+        float W = 0, U = 0, V = 0;
+        for (int j = 0; j < 3; j++) {
+            int vi = tri[best][j];
+            float w = bl[j] / e->z[vi];
+            W += w; U += w * pu[vi]; V += w * pv[vi];
+        }
+        if (!(W > 0)) { v[3] = 16.f / e->z[0]; continue; }
+        v[3] = 16.f * W;
+        if (tw > 0 && thh > 0) { v[6] = U / W / tw; v[7] = V / W / thh; }
     }
 }
 
@@ -576,17 +717,53 @@ static void wide_xform_bits(u32 dst, u32 segs)
     }
     wide_seg_bits(dst, RD32(p));
 }
+/* Video > Perspective-correct textures: the transform's fast path (part
+   state 0: the camera matrix at *0x558a68, 9 s16 / 4096 + translation at
+   +0x14) stores only the screen position; its depth (z = row 3 . v >> 12 +
+   tz, the divisor of that projection) goes to the record's +8 as the other
+   paths do - nothing reads +8 of these records (their flags stay 0) */
+static void persp_plain_seg(u32 src, u32 dst, u32 u, u32 m)
+{
+    u32 start = u & 0xffff, cnt = u >> 16;
+    s32 m6 = (s16)RD16(m + 12), m7 = (s16)RD16(m + 14), m8 = (s16)RD16(m + 16), tz = (s32)RD32(m + 0x1c);
+    for (u32 j = start; j < start + cnt && j < 65536; j++) {
+        u32 v = src + j * 8;
+        s32 z = (s32)((u32)((s16)RD16(v) * m6) + (u32)((s16)RD16(v + 2) * m7) + (u32)((s16)RD16(v + 4) * m8)) >> 12;
+        WR32(dst + j * 32 + 8, (u32)(z + tz));
+    }
+}
+static void persp_xform_depth(u32 src, u32 dst, u32 segs, u32 m)
+{
+    u32 p = segs, n = RD32(p);
+    if (n > 256 || !m) return;
+    p += 4;
+    for (u32 i = 0; i < n; i++, p += 4)
+        if ((MEM[0x523f10 + i] & 7) == 0 && RD32(p)) persp_plain_seg(src, dst, RD32(p), m);
+    u32 k = RD32(p);
+    p += 4;
+    if (k > 256) return;
+    for (u32 i = 0; i < k; i++, p += 8) {
+        u32 parts = RD32(p + 4);
+        u8 a = MEM[0x523f10 + (parts & 0xffff)], b = MEM[0x523f10 + (parts >> 16)];
+        if (a == 2 || b == 2 || a == 4 || b == 4) continue;
+        if (a == 0 || b == 0) persp_plain_seg(src, dst, RD32(p), m);
+    }
+}
 void N_xform(void)
 {
-    u32 dst = RD32(cpu.r[R_ESP] + 8), segs = RD32(cpu.r[R_ESP] + 12);
+    u32 src = RD32(cpu.r[R_ESP] + 4), dst = RD32(cpu.r[R_ESP] + 8), segs = RD32(cpu.r[R_ESP] + 12), m = RD32(0x558a68);
     rt_wrap_orig("N_xform", NULL)();
     if (wide_w && dst && segs) wide_xform_bits(dst, segs);
+    extern int opt_persp;
+    if (opt_persp && src && dst && segs) persp_xform_depth(src, dst, segs, m);
 }
 void N_xform2(void)
 {
-    u32 dst = RD32(cpu.r[R_ESP] + 8), segs = RD32(cpu.r[R_ESP] + 12);
+    u32 src = RD32(cpu.r[R_ESP] + 4), dst = RD32(cpu.r[R_ESP] + 8), segs = RD32(cpu.r[R_ESP] + 12), m = RD32(0x558a68);
     rt_wrap_orig("N_xform2", NULL)();
     if (wide_w && dst && segs) wide_xform_bits(dst, segs);
+    extern int opt_persp;
+    if (opt_persp && src && dst && segs) persp_xform_depth(src, dst, segs, m);
 }
 
 /* 461670 (cdecl: a view-space point x y z): its outcode.  The camera scales x

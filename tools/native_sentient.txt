@@ -24,3 +24,4 @@
 461670 N_outcode wrap
 4614f0 N_draw_room wrap
 462e10 N_poly_clip wrap
+462c50 N_poly_submit wrap

@@ -409,6 +409,11 @@ static void frame_done(void)
         if (st < 0) st = getenv(ENV("WIDE_AT")) && sscanf(getenv(ENV("WIDE_AT")), "%d,%d", &at, &val) == 2 ? 1 : 0;
         if (st == 1 && (int)t >= at) { extern int opt_wide; void wide_changed(void); opt_wide = val; wide_changed(); st = 0; rec_gfx("TEST widescreen set to %d", val); }
     }
+    {   /* test switch SENT_PERSP_AT=ms,value: Perspective-correct textures set then */
+        static int st = -1, at, val;
+        if (st < 0) st = getenv(ENV("PERSP_AT")) && sscanf(getenv(ENV("PERSP_AT")), "%d,%d", &at, &val) == 2 ? 1 : 0;
+        if (st == 1 && (int)t >= at) { extern int opt_persp; opt_persp = val; st = 0; rec_gfx("TEST perspective textures set to %d", val); }
+    }
     while (shot_next < nshots && t >= shots[shot_next]) { save_shot(shots[shot_next]); shot_next++; }
     static int recording = -1;   /* RECORD test runs present while hidden (present.c records the picture) */
     if (recording < 0) recording = getenv(ENV("RECORD")) != NULL;
