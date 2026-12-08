@@ -473,12 +473,17 @@ static u32 polyz_slot(u32 P, int n, s16 *k)
     return h & 65535;
 }
 static u32 polyz_stored, polyz_hit, polyz_miss, polyz_calls, polyz_noxy, polyz_noz;
+static void polyz_store(u32 p);
 void N_poly_submit(void)
 {
+    /* stored before the call: the game draws (writes the triangles) inside it */
     u32 p = RD32(cpu.r[R_ESP] + 4);
-    rt_wrap_orig("N_poly_submit", NULL)();
     extern int opt_persp;
-    if (!opt_persp || !p) return;
+    if (opt_persp && p) polyz_store(p);
+    rt_wrap_orig("N_poly_submit", NULL)();
+}
+static void polyz_store(u32 p)
+{
     polyz_calls++;
     int n = (s16)RD16(p + 0x40);
     if (n < 3 || n > 4) return;
@@ -537,8 +542,13 @@ static void persp_tlv(u32 P, int n0, u32 dest, u32 n, int ox, int oy, float tw, 
         static int on = -1, said;   /* TEST SENT_PZLOG: polygons without a depth */
         if (on < 0) on = getenv("SENT_PZLOG") != NULL;
         extern u32 t0;
-        if (on && said < 200 && now_ms() - t0 > 41000) {
+        if (on && said < 200 && now_ms() - t0 > 42200) {
             said++;
+            {
+                char tb[300]; int o = 0;
+                for (u32 q = 0; q < n && q < 6; q++) { float *v = (float *)(MEM + dest + q * 32); o += snprintf(tb + o, sizeof tb - o, " %.0f,%.0f %.1f,%.1f", v[0] - ox, v[1] - oy, v[6] * tw, v[7] * thh); }
+                rec_gfx("PZ miss TLVs (minus view offset, uv x size):%s", tb);
+            }
             if (said == 1) rec_gfx("PZ state-0 polygon function %08x", RD32(0x557740));
             rec_gfx("PZ miss n %d: %d,%d %d,%d | %d,%d %d,%d | %d,%d %d,%d | %d,%d %d,%d flags %02x | slot n %d %d,%d %d,%d", n0, k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7],
                     k[8], k[9], k[10], k[11], k[12], k[13], k[14], k[15], MEM[P + 0x43], e->n, e->k[0], e->k[1], e->k[2], e->k[3]);
@@ -736,6 +746,25 @@ static void persp_xform_depth(u32 src, u32 dst, u32 segs, u32 m)
 {
     u32 p = segs, n = RD32(p);
     if (n > 256 || !m) return;
+    {   /* TEST SENT_ZUNITS: full-path depth (+8) vs the fast path's formula, same vertex */
+        static int on = -1, said;
+        if (on < 0) on = getenv("SENT_ZUNITS") != NULL;
+        if (on && said < 40) {
+            u32 q = segs + 4;
+            for (u32 i = 0; i < n && said < 40; i++, q += 4) {
+                if ((MEM[0x523f10 + i] & 7) != 2 || !RD32(q)) continue;
+                u32 u = RD32(q), j = u & 0xffff, v = src + j * 8, r = dst + j * 32;
+                s32 m6 = (s16)RD16(m + 12), m7 = (s16)RD16(m + 14), m8 = (s16)RD16(m + 16), tz = (s32)RD32(m + 0x1c);
+                s32 z = ((s32)((u32)((s16)RD16(v) * m6) + (u32)((s16)RD16(v + 2) * m7) + (u32)((s16)RD16(v + 4) * m8)) >> 12) + tz;
+                s32 x = ((s32)((u32)((s16)RD16(v) * (s16)RD16(m))) + (s32)((s16)RD16(v + 2) * (s16)RD16(m + 2)) + (s32)((s16)RD16(v + 4) * (s16)RD16(m + 4))) >> 12;
+                x += (s32)RD32(m + 0x14);
+                rec_gfx("ZUNITS full z %d x %d sx %d | fast z %d x %d sx %d (h %d c %d) | global m %d %d %d", (s32)RD32(r + 8), (s32)RD32(r), (s16)RD16(r + 0xc),
+                        z, x, z ? (int)((long long)x * (s32)RD32(0x55898c) / z) + (s16)RD16(0x558980) : 0, (s32)RD32(0x55898c), (s16)RD16(0x558980),
+                        (s16)RD16(0x558a54), (s16)RD16(0x558a56), (s16)RD16(0x558a58));
+                said++;
+            }
+        }
+    }
     p += 4;
     for (u32 i = 0; i < n; i++, p += 4)
         if ((MEM[0x523f10 + i] & 7) == 0 && RD32(p)) persp_plain_seg(src, dst, RD32(p), m);
