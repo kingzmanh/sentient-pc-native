@@ -364,6 +364,7 @@ static void save_shot(u32 t)
     snprintf(dir, sizeof dir, "%s\\shots", rt_exe_dir);
     CreateDirectoryA(dir, NULL);
     snprintf(p, sizeof p, "%s\\shot_%06u.bmp", dir, t);
+    rec_gfx("SHOT %06u", t);
     if (getenv(ENV("HISHOT"))) {   /* test switch: also the Direct3D N x render target (d3d.c) */
         void d3d_shot(const char *path);
         char hp[780];
@@ -403,6 +404,11 @@ static void frame_done(void)
         }
     }
     u32 t = now_ms() - t0;
+    {   /* test switch SENT_WIDE_AT=ms,value: Widescreen set to value then (the same view in both shapes) */
+        static int st = -1, at, val;
+        if (st < 0) st = getenv(ENV("WIDE_AT")) && sscanf(getenv(ENV("WIDE_AT")), "%d,%d", &at, &val) == 2 ? 1 : 0;
+        if (st == 1 && (int)t >= at) { extern int opt_wide; void wide_changed(void); opt_wide = val; wide_changed(); st = 0; rec_gfx("TEST widescreen set to %d", val); }
+    }
     while (shot_next < nshots && t >= shots[shot_next]) { save_shot(shots[shot_next]); shot_next++; }
     static int recording = -1;   /* RECORD test runs present while hidden (present.c records the picture) */
     if (recording < 0) recording = getenv(ENV("RECORD")) != NULL;

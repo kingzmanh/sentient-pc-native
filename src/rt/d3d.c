@@ -564,7 +564,10 @@ static void flush_tris(void)
         static int lock_fr = -1;   /* fr >= 10000: the first frame at or after that many ms */
         extern u32 t0;
         if (on && fr >= 10000 && lock_fr < 0 && now_ms() - t0 >= (u32)fr) lock_fr = d3d_frames;
-        if (on && (fr >= 10000 ? d3d_frames == lock_fr : d3d_frames == fr))
+        static int all = -1, all0, all1;   /* SENT_TRIALL=from_ms,to_ms: every scene triangle of every frame then */
+        if (all < 0) all = getenv("SENT_TRIALL") && sscanf(getenv("SENT_TRIALL"), "%d,%d", &all0, &all1) == 2;
+        if (all) { on = 1; bx0 = -100000; by0 = -100000; bx1 = 100000; by1 = 100000; }
+        if (on && (all ? (now_ms() - t0 >= (u32)all0 && now_ms() - t0 <= (u32)all1) : fr >= 10000 ? d3d_frames == lock_fr : d3d_frames == fr))
             for (int k = 0; k + 2 < nidx; k += 3) {
                 TLV *a = &verts[idx[k]], *b = &verts[idx[k + 1]], *c = &verts[idx[k + 2]];
                 int in = 0;

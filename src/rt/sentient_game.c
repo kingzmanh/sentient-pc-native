@@ -307,6 +307,7 @@ void N_res_ready(void)
    view sizes larger on every side: polygons near the screen are no longer
    cut, keep their own triangles, and the GPU trims them at the picture's
    edge; only huge ones are still cut, far outside the picture. */
+static int in_clip_poly;   /* N_scene_tlv's view recorder: our larger rectangle is not a change */
 void N_clip_poly(void)
 {
     u32 th = cpu.r[R_ECX];
@@ -314,11 +315,42 @@ void N_clip_poly(void)
     s16 w = (s16)RD16(R - 0x54), h = (s16)RD16(R - 0x52), x = (s16)RD16(R - 0x50), y = (s16)RD16(R - 0x4e);
     static int off = -1;
     if (off < 0) off = getenv("SENT_GAMECLIP") != NULL;   /* test switch: the game's own cut */
-    if (!off && w > 0 && h > 0 && w <= 2000 && h <= 2000) {
+    /* only when every corner is inside the larger rectangle: a polygon that
+       reaches past it (a corner close to or behind the eye, projected far
+       away) would be cut out there and came out as big flat shapes - those
+       keep the game's own cut at the view's edges */
+    int all_in = 0;
+    u32 P = RD32(RD32(RD32(th - 0x70) + 8) - 0x24 + th);
+    if (!off && P && w > 0 && h > 0 && w <= 2000 && h <= 2000) {
+        u32 cb = RD32(0x52cad8), co = cb ? RD32(RD32(cb + 100) + 4) : 0;
+        int ox = cb ? (s16)RD16(co + 0x98 + cb) : 0, oy = cb ? (s16)RD16(co + 0x9a + cb) : 0;
+        int n0 = (s16)RD16(P + 0x40);
+        all_in = n0 >= 3 && n0 <= 4;
+        int px[4], py[4];
+        for (int i = 0; i < n0 && all_in; i++) {
+            px[i] = (s16)RD16(P + i * 12) + ox; py[i] = (s16)RD16(P + i * 12 + 2) + oy;
+            all_in = px[i] >= x - 2 * w && px[i] < x + 3 * w && py[i] >= y - 2 * h && py[i] < y + 3 * h;
+        }
+        /* a 4-corner polygon must be a clean (convex) shape: one with a corner
+           near or behind the eye is twisted (a bow tie) on screen, and its two
+           triangles would cover far more than the game's cut of it */
+        if (all_in && n0 == 4) {
+            int pos = 0, neg = 0;
+            for (int i = 0; i < 4; i++) {
+                int a2 = (i + 1) & 3, b2 = (i + 2) & 3;
+                long long cr = (long long)(px[a2] - px[i]) * (py[b2] - py[a2]) - (long long)(py[a2] - py[i]) * (px[b2] - px[a2]);
+                if (cr > 0) pos++; else if (cr < 0) neg++;
+            }
+            all_in = pos == 4 || neg == 4;
+        }
+    }
+    if (all_in) {
         WR16(R - 0x54, (u16)(5 * w)); WR16(R - 0x52, (u16)(5 * h));
         WR16(R - 0x50, (u16)(x - 2 * w)); WR16(R - 0x4e, (u16)(y - 2 * h));
     }
+    in_clip_poly = 1;
     rt_wrap_orig("N_clip_poly", NULL)();
+    in_clip_poly = 0;
     WR16(R - 0x54, (u16)w); WR16(R - 0x52, (u16)h); WR16(R - 0x50, (u16)x); WR16(R - 0x4e, (u16)y);
 }
 
@@ -357,7 +389,7 @@ void N_scene_tlv(void)
         {   /* recorder: the view's globals (0x52cad8 + 0x90.. and the clip rectangle), when they change */
             static u32 last[4];
             u32 cur[4] = { cb ? RD32(co + 0x90 + cb) : 0, cb ? RD32(co + 0x94 + cb) : 0, cb ? RD32(co + 0x98 + cb) : 0, RD32(R - 0x54) };
-            if (memcmp(cur, last, sizeof cur)) {
+            if (!in_clip_poly && memcmp(cur, last, sizeof cur)) {
                 memcpy(last, cur, sizeof cur);
                 rec_gfx("GAME view: +90 %d,%d +94 %d,%d +98 %d,%d | clip w,h %d,%d x,y %d,%d | object %08x+%x",
                         (s16)cur[0], (s16)(cur[0] >> 16), (s16)cur[1], (s16)(cur[1] >> 16), (s16)cur[2], (s16)(cur[2] >> 16),
@@ -365,6 +397,25 @@ void N_scene_tlv(void)
             }
         }
         int ox = cb ? (s16)RD16(co + 0x98 + cb) : 0, oy = cb ? (s16)RD16(co + 0x9a + cb) : 0;
+        {   /* test switch SENT_BIGLOG: a triangle from one corner of the view to the opposite one - its polygon */
+            static int on = -1, said;
+            if (on < 0) on = getenv("SENT_BIGLOG") != NULL;
+            if (on && P && said < 300) {
+                int c00 = 0, c11 = 0, c01 = 0, c10 = 0;
+                for (u32 k = 0; k < n; k++) {
+                    float *v = (float *)(MEM + dest + k * 32);
+                    c00 |= v[0] == x0 && v[1] == y0; c11 |= v[0] == x1 && v[1] == y1;
+                    c01 |= v[0] == x0 && v[1] == y1; c10 |= v[0] == x1 && v[1] == y0;
+                }
+                if ((c00 && c11) || (c01 && c10)) {
+                    char b[400]; int o = 0, n0 = (s16)RD16(P + 0x40);
+                    for (int i = 0; i < n0 && i < 4; i++) o += snprintf(b + o, sizeof b - o, " %d,%d", (s16)RD16(P + i * 12), (s16)RD16(P + i * 12 + 2));
+                    float *v = (float *)(MEM + dest);
+                    rec_gfx("BIG tri: polygon%s (n %d) colour %08x", b, n0, RD32(dest + 16));
+                    (void)v; said++;
+                }
+            }
+        }
         float tw = (float)(s16)RD16(0x57f030) - 1.f, thh = (float)(s16)RD16(0x57f032) - 1.f;
         if ((n0 == 3 || n0 == 4) && tw > 0 && thh > 0)
             for (u32 k = 0; k < n; k++) {
@@ -478,13 +529,18 @@ void wide_changed(void)
 static void wide_seg_bits(u32 dst, u32 u)
 {
     int E = (wide_w - 320) / 2;
+    s32 W = (s32)RD32(0x524f44);   /* the view's width (320) */
     u32 start = u & 0xffff, cnt = u >> 16;
-    if (!cnt || cnt > 8192) return;
+    if (!cnt || cnt > 8192 || W <= 0) return;
     for (u32 v = start; v < start + cnt; v++) {
         u32 a = dst + v * 32;
-        int x = (s16)RD16(a + 0xc);
+        /* the screen x as the game works it out (32-bit; the stored one is
+           only 16-bit and wraps for points close to the eye) */
+        s32 z = (s32)RD32(a + 8);
+        long long zz = z < 1 ? (z == 0 ? -1 : z) : z;
+        long long x = (long long)(s32)RD32(a) * W / (zz * 2) + (W >> 1);
         u32 f = RD32(a + 0x10) & ~0x33u;
-        if ((s32)RD32(a + 8) < 1) {   /* behind the eye: the game's mirrored bits, wider */
+        if (z < 1) {   /* behind the eye: the game's mirrored bits, wider */
             if (x > -E - 0x101) f |= 2;
             if (x >= -E) f |= 0x20;
             if (x <= 320 + E) f |= 0x10;
@@ -500,17 +556,24 @@ static void wide_seg_bits(u32 dst, u32 u)
     }
 }
 /* the segment list: n, n segments (one per part); m, m pairs (segment, the
-   two parts sharing it); a last segment (count 0 = none) */
+   two parts sharing it); a last segment (count 0 = none).  Only the segments
+   the game gives the full treatment (bits written): a part in state 2
+   (DAT_00523f10, low 3 bits), a shared segment with a part exactly 2, the
+   last segment.  Other states write no bits or 0 - left alone. */
 static void wide_xform_bits(u32 dst, u32 segs)
 {
     u32 p = segs, n = RD32(p);
     if (n > 256) return;
     p += 4;
-    for (u32 i = 0; i < n; i++, p += 4) wide_seg_bits(dst, RD32(p));
+    for (u32 i = 0; i < n; i++, p += 4)
+        if ((MEM[0x523f10 + i] & 7) == 2) wide_seg_bits(dst, RD32(p));
     u32 m = RD32(p);
     p += 4;
     if (m > 256) return;
-    for (u32 i = 0; i < m; i++, p += 8) wide_seg_bits(dst, RD32(p));
+    for (u32 i = 0; i < m; i++, p += 8) {
+        u32 parts = RD32(p + 4);
+        if (MEM[0x523f10 + (parts & 0xffff)] == 2 || MEM[0x523f10 + (parts >> 16)] == 2) wide_seg_bits(dst, RD32(p));
+    }
     wide_seg_bits(dst, RD32(p));
 }
 void N_xform(void)
