@@ -14,9 +14,9 @@ written for today's PCs. It doesn't use compatibility layers, wrappers or an emu
 | | |
 |---|---|
 | ![Main menu](docs/media/main_menu.jpg) | ![Thought bubble](docs/media/thought_bubble.jpg) |
-| Main menu | Thought bubbles: the station's air is running out |
-| ![Hangar window](docs/media/hangar_window.jpg) | ![The alarm](docs/media/alarm_steam.jpg) |
-| The hangar window, widescreen at 4x | The radiation alarm and leaking steam |
+| Main menu | A thought bubble |
+| ![Docking bay window](docs/media/hangar_window.jpg) | ![The alarm](docs/media/alarm_steam.jpg) |
+| The docking bay window, widescreen at 4x | The red alarm and leaking steam |
 
 ### Internal resolution: the 3D is rendered again at up to 4x
 
@@ -34,14 +34,10 @@ detail.
   while the menus and pictures keep their 4:3 shape in the middle.
 - **Perspective-correct textures** – Video menu, off by default (off = the original look, where floor and
   wall textures bend as you move, like on the PlayStation).
-- **Mouse look** – hold the right mouse button to look around.
 - **WASD** alongside the cursor keys.
-- **Fixes for the original's own bugs** – sounds that came out far too quiet (the alarm took over an
-  ended sound's distance), a white square that flashed when the pointer changed shape, and textures that
-  bent at the screen corners.
+- **Fixes for the original's own bugs** – sounds that came out far too quiet (the alarm took over the
+  distance of a sound that had already ended) and textures that bent at the screen corners.
 - **Loading screens** stay up long enough to be seen (about 3 seconds).
-- **Renderer** – Direct3D (sharp 3D at the internal resolution, default) or the game's own software
-  renderer (the original 320x240 look).
 - **Presentation** – upscale filters (edge-adaptive FSR-style, bicubic, nearest, bilinear, sharp bilinear,
   xBR), contrast-adaptive sharpening, any window size, Alt+Enter fullscreen.
 
